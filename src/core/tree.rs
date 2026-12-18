@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use super::sort::SortSpec;
@@ -219,13 +219,9 @@ impl Tree {
     /// The node for `path` if it is already in the tree, without loading
     /// anything.
     pub fn find_loaded(&self, path: &Path) -> Option<NodeId> {
-        let rel = path.strip_prefix(&self.nodes[0].entry.path).ok()?;
         let mut id = self.root();
-        for comp in rel.components() {
-            let Component::Normal(name) = comp else {
-                continue;
-            };
-            id = self.find_child(id, &name.to_string_lossy())?;
+        for name in relative_names(&self.nodes[0].entry.path, path)? {
+            id = self.find_child(id, &name)?;
         }
         Some(id)
     }
@@ -233,15 +229,11 @@ impl Tree {
     /// Load and expand the directories leading to `path` and return its node,
     /// or `None` if `path` is outside this tree or does not exist in it.
     pub fn locate(&mut self, path: &Path) -> Option<NodeId> {
-        let root_path = self.nodes[0].entry.path.clone();
-        let rel = path.strip_prefix(&root_path).ok()?;
+        let names = relative_names(&self.nodes[0].entry.path, path)?;
         let mut id = self.root();
-        for comp in rel.components() {
-            let Component::Normal(name) = comp else {
-                continue;
-            };
+        for name in names {
             self.expand(id);
-            id = self.find_child(id, &name.to_string_lossy())?;
+            id = self.find_child(id, &name)?;
         }
         self.load(id);
         Some(id)
@@ -362,6 +354,59 @@ impl Tree {
             );
         }
         out
+    }
+}
+
+/// Resolve `.` and `..` without touching the disk, so `C:\\x\\a\\..\\b`
+/// and `C:\\x\\b` name the same folder.
+pub fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                // Never pop past the root or a drive prefix.
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Names leading from `base` down to `path`, or `None` if `path` is not
+/// inside `base`. Windows and macOS compare names case-insensitively.
+fn relative_names(base: &Path, path: &Path) -> Option<Vec<String>> {
+    let base = normalize(base);
+    let path = normalize(path);
+    let mut b = base.components();
+    let mut p = path.components();
+    loop {
+        match (b.next(), p.next()) {
+            (None, None) => return Some(Vec::new()),
+            (None, Some(first)) => {
+                let mut names = vec![first.as_os_str().to_string_lossy().into_owned()];
+                names.extend(p.map(|c| c.as_os_str().to_string_lossy().into_owned()));
+                return Some(names);
+            }
+            (Some(_), None) => return None,
+            (Some(x), Some(y)) => {
+                let (x, y) = (
+                    x.as_os_str().to_string_lossy(),
+                    y.as_os_str().to_string_lossy(),
+                );
+                let same = if cfg!(any(windows, target_os = "macos")) {
+                    x.to_lowercase() == y.to_lowercase()
+                } else {
+                    x == y
+                };
+                if !same {
+                    return None;
+                }
+            }
+        }
     }
 }
 
@@ -543,5 +588,16 @@ pub(crate) mod tests {
             tree.node(*root.children.last().unwrap()).entry.name,
             ".hidden"
         );
+    }
+
+    #[test]
+    fn lookups_resolve_dot_dot() {
+        let t = fixture();
+        let mut tree = open(&t);
+        let b = tree.locate(&t.path().join("a").join("b")).unwrap();
+        let odd = t.path().join("c").join("..").join("a").join(".").join("b");
+        assert_eq!(tree.find_loaded(&odd), Some(b));
+        assert_eq!(tree.locate(&odd), Some(b));
+        assert_eq!(normalize(Path::new("/x/../../y")), PathBuf::from("/y"));
     }
 }

@@ -271,7 +271,7 @@ impl Navigator {
     /// Jump to a directory. Inside the current tree it expands the way
     /// there; elsewhere it opens a new tree rooted at `path`. Tags are kept.
     pub fn go_to(&mut self, vfs: Arc<dyn Vfs>, path: &Path) -> io::Result<()> {
-        let path = std::path::absolute(path)?;
+        let path = super::tree::normalize(&std::path::absolute(path)?);
         if let Some(id) = self.tree.locate(&path) {
             self.select_dir(id);
             self.focus = Focus::Tree;

@@ -155,7 +155,7 @@ pub struct App {
 
 impl App {
     pub fn new(vfs: Arc<dyn Vfs>, start: &Path) -> io::Result<Self> {
-        let start = std::path::absolute(start)?;
+        let start = crate::core::tree::normalize(&std::path::absolute(start)?);
         let tree = Tree::open(vfs.clone(), &start)?;
         Ok(Self {
             nav: Navigator::new(tree),

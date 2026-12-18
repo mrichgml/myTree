@@ -195,6 +195,8 @@ impl App {
         if dest.is_relative() {
             dest = self.nav.current_dir().join(dest);
         }
+        // `..\b` must become a plain path so the tree can find (and refresh) it.
+        let dest = crate::core::tree::normalize(&dest);
         if !dest.is_dir() {
             return self.fail(format!(
                 "{} is not a folder. Create it first with n.",

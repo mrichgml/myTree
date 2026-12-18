@@ -423,3 +423,27 @@ fn progress_bar_and_esc_cancels_job() {
         "nothing left behind"
     );
 }
+
+#[test]
+fn copy_to_dot_dot_path_refreshes_already_viewed_destination() {
+    let t = fixture();
+    let mut a = app(&t);
+    // View beta first so its (empty) file list is cached.
+    key(&mut a, KeyCode::Down);
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.nav.tree.node(a.nav.cursor()).entry.name, "beta");
+    assert!(a.nav.files().is_empty());
+    // Copy alpha's file to ..\beta, typed relative to alpha.
+    key(&mut a, KeyCode::Up);
+    key(&mut a, KeyCode::Tab);
+    key(&mut a, KeyCode::Char('c'));
+    let sep = std::path::MAIN_SEPARATOR;
+    clear_and_type(&mut a, &format!("..{sep}beta"));
+    key(&mut a, KeyCode::Enter);
+    settle(&mut a);
+    assert!(t.path().join("beta/日本語.txt").exists());
+    key(&mut a, KeyCode::Tab);
+    key(&mut a, KeyCode::Down);
+    let names: Vec<_> = a.nav.files().iter().map(|e| e.name.clone()).collect();
+    assert_eq!(names, ["日本語.txt"], "destination list was refreshed");
+}
