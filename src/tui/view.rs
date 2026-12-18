@@ -46,9 +46,92 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_files(frame, file_area, app);
     draw_info(frame, info, app);
     draw_status(frame, status, app);
-    if let Mode::Help { scroll } = app.mode {
-        draw_help(frame, app, scroll);
+    match &app.mode {
+        Mode::Help { scroll } => draw_help(frame, app, *scroll),
+        Mode::Conflict { path } => draw_conflict(frame, path),
+        _ => {}
     }
+}
+
+fn draw_progress(frame: &mut Frame, area: Rect, job: &super::ops::RunningJob) {
+    let p = &job.progress;
+    let pct = (p.fraction() * 100.0).round().clamp(0.0, 100.0) as usize;
+    const BAR: usize = 20;
+    let filled = pct * BAR / 100;
+    let name = p
+        .current
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let head = format!(" {} {pct:>3}% ", job.kind().verb());
+    let tail = format!(" {}/{} files  ", p.files_done, p.files_total);
+    let hint = " Esc cancel";
+    let used = head.width() + BAR + tail.width() + hint.width();
+    let name = truncate(&name, usize::from(area.width).saturating_sub(used + 1));
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(head, Style::new().fg(ACCENT).bold()),
+            Span::styled("█".repeat(filled), Style::new().fg(ACCENT)),
+            Span::styled("░".repeat(BAR - filled), Style::new().dim()),
+            Span::raw(tail),
+            Span::raw(name),
+            Span::raw(" "),
+            Span::styled(hint, Style::new().dim()),
+        ]),
+        area,
+    );
+}
+
+fn draw_conflict(frame: &mut Frame, path: &std::path::Path) {
+    let area = frame.area();
+    let w = area.width.saturating_sub(4).min(64);
+    let h = 7.min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::Yellow))
+        .title(Span::styled(
+            " Already exists ",
+            Style::new().fg(Color::Yellow).bold(),
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+    let inner_w = usize::from(inner.width);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let dir = path
+        .parent()
+        .map(|d| d.display().to_string())
+        .unwrap_or_default();
+    let key = |k: &'static str| Span::styled(k, Style::new().fg(ACCENT).bold());
+    let lines = vec![
+        Line::from(truncate(&name, inner_w)).bold(),
+        Line::from(truncate_left(&format!("in {dir}"), inner_w)).dim(),
+        Line::default(),
+        Line::from(vec![
+            key("o"),
+            Span::raw(" overwrite  "),
+            key("s"),
+            Span::raw(" skip  "),
+            key("Esc"),
+            Span::raw(" cancel job"),
+        ]),
+        Line::from(vec![
+            key("O"),
+            Span::raw(" overwrite all  "),
+            key("S"),
+            Span::raw(" skip all"),
+        ]),
+    ];
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 pub(crate) fn sort_label(nav: &Navigator) -> String {
@@ -351,6 +434,26 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         );
         let x = area.x + (label.width() + before.width()) as u16;
         frame.set_cursor_position(Position::new(x.min(area.right().saturating_sub(1)), area.y));
+        return;
+    }
+    if let Mode::Confirm(c) = &app.mode {
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} ", c.question),
+                    Style::new().fg(Color::Yellow).bold(),
+                ),
+                Span::styled("y", Style::new().fg(ACCENT).bold()),
+                Span::raw(" yes  "),
+                Span::styled("n", Style::new().fg(ACCENT).bold()),
+                Span::raw(" no"),
+            ]),
+            area,
+        );
+        return;
+    }
+    if let Some(job) = &app.job {
+        draw_progress(frame, area, job);
         return;
     }
     if let Some((msg, error)) = &app.message {

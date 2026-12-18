@@ -96,12 +96,25 @@ fn run_file_manager(start: PathBuf) -> Result<()> {
     let mut app = Fm::new(Arc::new(LocalFs), &start)
         .map_err(|e| anyhow::anyhow!("can't open {}: {e}", start.display()))?;
     with_terminal(|terminal| {
+        let mut dirty = true;
         loop {
-            terminal.draw(|frame| tui::draw(frame, &mut app))?;
-            let ev = event::read()?;
-            if app.handle_event(&ev) == FmControl::Quit {
-                return Ok(());
+            if dirty {
+                terminal.draw(|frame| tui::draw(frame, &mut app))?;
             }
+            // Wake often while a job runs so its progress keeps moving.
+            let wait = if app.job.is_some() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(500)
+            };
+            dirty = false;
+            if event::poll(wait)? {
+                if app.handle_event(&event::read()?) == FmControl::Quit {
+                    return Ok(());
+                }
+                dirty = true;
+            }
+            dirty |= app.tick();
         }
     })
 }

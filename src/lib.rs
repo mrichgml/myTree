@@ -4,5 +4,6 @@
 pub mod command;
 pub mod core;
 pub mod keymap;
+pub mod ops;
 pub mod tui;
 pub mod vfs;

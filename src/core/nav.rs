@@ -271,7 +271,7 @@ impl Navigator {
     /// Jump to a directory. Inside the current tree it expands the way
     /// there; elsewhere it opens a new tree rooted at `path`. Tags are kept.
     pub fn go_to(&mut self, vfs: Arc<dyn Vfs>, path: &Path) -> io::Result<()> {
-        let path = std::path::absolute(path)?;
+        let path = super::tree::normalize(&std::path::absolute(path)?);
         if let Some(id) = self.tree.locate(&path) {
             self.select_dir(id);
             self.focus = Focus::Tree;
@@ -288,6 +288,44 @@ impl Navigator {
             ..Navigator::new(tree)
         };
         Ok(())
+    }
+
+    /// Re-read the directories containing (or being) these paths, if they
+    /// are in the tree, after a file operation changed them.
+    pub fn refresh_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) {
+        let mut ids = Vec::new();
+        for p in paths {
+            for candidate in [Some(p), p.parent()].into_iter().flatten() {
+                if let Some(id) = self.tree.find_loaded(candidate)
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+        }
+        for id in ids {
+            self.tree.reload(id);
+        }
+        self.reveal_cursor();
+        self.clamp_file_cursor();
+    }
+
+    /// Select a directory by path if it is in the tree (loading the way).
+    pub fn select_path(&mut self, path: &Path) -> bool {
+        match self.tree.locate(path) {
+            Some(id) => {
+                self.select_dir(id);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Put the file cursor on the file with this path, if listed.
+    pub fn select_file(&mut self, path: &Path) {
+        if let Some(i) = self.files().iter().position(|e| e.path == path) {
+            self.file_cursor = i;
+        }
     }
 
     /// The root of the current tree.

@@ -188,7 +188,7 @@ fn help_overlay_and_unimplemented_command() {
     key(&mut a, KeyCode::Esc);
     assert_eq!(a.mode, Mode::Normal);
 
-    key(&mut a, KeyCode::Char('c'));
+    key(&mut a, KeyCode::Char('/'));
     let s = text(&render(&mut a, 100, 20));
     assert!(s.contains("not available yet"), "{s}");
     assert_eq!(key(&mut a, KeyCode::Char('q')), Control::Quit);
@@ -250,4 +250,200 @@ fn scrolling_keeps_cursor_visible_in_large_dirs() {
     key(&mut a, KeyCode::PageUp);
     let s = text(&render(&mut a, 80, 24));
     assert!(s.contains("f0463.txt") && !s.contains("f0499.txt"), "{s}");
+}
+
+/// Run background work until the job finishes (or a conflict needs an answer).
+fn settle(a: &mut App) {
+    let start = std::time::Instant::now();
+    while a.job.is_some() && !matches!(a.mode, Mode::Conflict { .. }) {
+        a.tick();
+        assert!(start.elapsed().as_secs() < 10, "job did not finish");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn clear_and_type(a: &mut App, s: &str) {
+    a.handle_event(&Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    a.handle_event(&Event::Paste(s.to_string()));
+}
+
+#[test]
+fn copy_file_through_prompt_then_conflict_dialog() {
+    let t = fixture();
+    let mut a = app(&t);
+    key(&mut a, KeyCode::Tab); // files: notes.txt
+    key(&mut a, KeyCode::Char('c'));
+    let s = text(&render(&mut a, 100, 20));
+    assert!(s.contains("Copy notes.txt to:"), "{s}");
+    clear_and_type(&mut a, "beta"); // relative to the current folder
+    key(&mut a, KeyCode::Enter);
+    settle(&mut a);
+    assert!(t.path().join("beta/notes.txt").exists());
+    let s = text(&render(&mut a, 100, 20));
+    assert!(s.contains("Copied 1 file ("), "{s}");
+
+    // Again: the destination exists now, so the job asks.
+    key(&mut a, KeyCode::Char('c'));
+    clear_and_type(&mut a, "beta");
+    key(&mut a, KeyCode::Enter);
+    settle(&mut a);
+    let s = text(&render(&mut a, 100, 20));
+    assert!(
+        s.contains("Already exists") && s.contains("overwrite all"),
+        "{s}"
+    );
+    key(&mut a, KeyCode::Char('s'));
+    settle(&mut a);
+    assert!(a.job.is_none());
+    assert!(a.message.as_ref().unwrap().0.contains("1 skipped"));
+}
+
+#[test]
+fn copy_tagged_untags_and_refreshes_destination() {
+    let t = fixture();
+    let mut a = app(&t);
+    key(&mut a, KeyCode::Char('c')); // tree focus: nothing tagged is fine for plain copy
+    key(&mut a, KeyCode::Esc);
+    a.handle_event(&Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    assert!(a.message.as_ref().unwrap().1, "no tags is an error");
+
+    key(&mut a, KeyCode::Char('a')); // tag both root files
+    assert_eq!(a.nav.tags.len(), 2);
+    a.handle_event(&Event::Key(KeyEvent::new(
+        KeyCode::Char('c'),
+        KeyModifiers::CONTROL,
+    )));
+    clear_and_type(&mut a, &t.path().join("alpha").display().to_string());
+    key(&mut a, KeyCode::Enter);
+    settle(&mut a);
+    assert!(a.nav.tags.is_empty());
+    key(&mut a, KeyCode::Down); // alpha
+    let names: Vec<_> = a.nav.files().iter().map(|e| e.name.clone()).collect();
+    assert!(
+        names.contains(&"readme.md".to_string()) && names.contains(&"notes.txt".to_string()),
+        "{names:?}"
+    );
+}
+
+#[test]
+fn move_dir_from_tree_and_refuse_root() {
+    let t = fixture();
+    let mut a = app(&t);
+    key(&mut a, KeyCode::Char('m'));
+    assert!(a.message.as_ref().unwrap().0.contains("top folder"));
+    key(&mut a, KeyCode::Down); // alpha
+    key(&mut a, KeyCode::Char('m'));
+    clear_and_type(&mut a, &t.path().join("beta").display().to_string());
+    key(&mut a, KeyCode::Enter);
+    settle(&mut a);
+    assert!(t.path().join("beta/alpha/inner/deep.rs").exists());
+    assert!(!t.path().join("alpha").exists());
+    // The cursor left the moved folder and the tree no longer shows it.
+    let s = text(&render(&mut a, 100, 20));
+    assert!(!s.contains("+ alpha") && !s.contains("- alpha"), "{s}");
+}
+
+#[test]
+fn rename_and_make_dir() {
+    let t = fixture();
+    let mut a = app(&t);
+    key(&mut a, KeyCode::Tab);
+    key(&mut a, KeyCode::Char(' ')); // tag notes.txt (cursor moves to readme)
+    key(&mut a, KeyCode::Up);
+    key(&mut a, KeyCode::Char('r'));
+    clear_and_type(&mut a, "zz-notes.txt");
+    key(&mut a, KeyCode::Enter);
+    assert!(t.path().join("zz-notes.txt").exists());
+    assert_eq!(a.nav.current_file().unwrap().name, "zz-notes.txt");
+    assert!(
+        a.nav.tags.is_tagged(&t.path().join("zz-notes.txt")),
+        "tag follows rename"
+    );
+
+    key(&mut a, KeyCode::Char('r'));
+    clear_and_type(&mut a, "readme.md");
+    key(&mut a, KeyCode::Enter);
+    assert!(
+        a.message.as_ref().unwrap().1,
+        "renaming onto an existing file fails"
+    );
+
+    key(&mut a, KeyCode::Char('n'));
+    chars(&mut a, "new folder");
+    key(&mut a, KeyCode::Enter);
+    assert!(t.path().join("new folder").is_dir());
+    assert_eq!(a.nav.tree.node(a.nav.cursor()).entry.name, "new folder");
+}
+
+#[test]
+fn delete_asks_first_and_no_cancels() {
+    let t = fixture();
+    let mut a = app(&t);
+    key(&mut a, KeyCode::Tab);
+    key(&mut a, KeyCode::Char('d'));
+    let s = text(&render(&mut a, 100, 20));
+    assert!(s.contains("Move notes.txt to the"), "{s}");
+    key(&mut a, KeyCode::Char('n'));
+    assert_eq!(a.mode, Mode::Normal);
+    assert!(a.job.is_none());
+    assert!(t.path().join("notes.txt").exists());
+}
+
+#[test]
+fn progress_bar_and_esc_cancels_job() {
+    let t = tempfile::tempdir().unwrap();
+    fs::write(t.path().join("big.bin"), vec![0u8; 8 << 20]).unwrap();
+    fs::create_dir(t.path().join("out")).unwrap();
+    let mut a = app(&t);
+    let mut spec = crate::ops::JobSpec::copy(vec![t.path().join("big.bin")], t.path().join("out"));
+    spec.chunk_delay = Some(std::time::Duration::from_millis(30));
+    a.spawn_job_for_test(spec);
+    while a.job.as_ref().unwrap().progress.bytes_done == 0 {
+        a.tick();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let s = text(&render(&mut a, 100, 20));
+    assert!(s.contains("Copying") && s.contains("Esc cancel"), "{s}");
+    assert_eq!(
+        key(&mut a, KeyCode::Char('q')),
+        Control::Continue,
+        "no quitting mid-job"
+    );
+    key(&mut a, KeyCode::Esc);
+    settle(&mut a);
+    assert!(a.message.as_ref().unwrap().0.starts_with("Cancelled"));
+    assert!(
+        fs::read_dir(t.path().join("out")).unwrap().next().is_none(),
+        "nothing left behind"
+    );
+}
+
+#[test]
+fn copy_to_dot_dot_path_refreshes_already_viewed_destination() {
+    let t = fixture();
+    let mut a = app(&t);
+    // View beta first so its (empty) file list is cached.
+    key(&mut a, KeyCode::Down);
+    key(&mut a, KeyCode::Down);
+    assert_eq!(a.nav.tree.node(a.nav.cursor()).entry.name, "beta");
+    assert!(a.nav.files().is_empty());
+    // Copy alpha's file to ..\beta, typed relative to alpha.
+    key(&mut a, KeyCode::Up);
+    key(&mut a, KeyCode::Tab);
+    key(&mut a, KeyCode::Char('c'));
+    let sep = std::path::MAIN_SEPARATOR;
+    clear_and_type(&mut a, &format!("..{sep}beta"));
+    key(&mut a, KeyCode::Enter);
+    settle(&mut a);
+    assert!(t.path().join("beta/日本語.txt").exists());
+    key(&mut a, KeyCode::Tab);
+    key(&mut a, KeyCode::Down);
+    let names: Vec<_> = a.nav.files().iter().map(|e| e.name.clone()).collect();
+    assert_eq!(names, ["日本語.txt"], "destination list was refreshed");
 }
