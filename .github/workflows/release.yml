@@ -1,0 +1,53 @@
+name: Release
+
+# Push a tag such as v0.1.0 to build binaries for every platform and attach
+# them to a GitHub release.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows-x86_64 }
+          - { os: macos-latest, name: macos-arm64 }
+          - { os: ubuntu-latest, name: linux-x86_64 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "mytree-${{ github.ref_name }}-${{ matrix.name }}"
+          New-Item -ItemType Directory $name | Out-Null
+          Copy-Item target/release/mytree.exe, README.md $name
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          name="mytree-${{ github.ref_name }}-${{ matrix.name }}"
+          mkdir "$name"
+          cp target/release/mytree README.md "$name/"
+          tar czf "$name.tar.gz" "$name"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            mytree-*.zip
+            mytree-*.tar.gz
+          generate_release_notes: true

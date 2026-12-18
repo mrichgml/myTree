@@ -3,7 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
@@ -14,10 +14,8 @@ use crate::command::Command;
 use crate::core::nav::{Focus, Navigator};
 use crate::core::sort::SortKey;
 use crate::core::tree::{LoadState, NodeId, Tree};
+use crate::theme::Theme;
 use crate::vfs::{Entry, EntryKind};
-
-const ACCENT: Color = Color::Cyan;
-const TAGGED: Color = Color::Yellow;
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let [title, body, info, status] = Layout::vertical([
@@ -32,6 +30,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Layout::horizontal([Constraint::Percentage(app.split), Constraint::Min(0)]).areas(body);
     app.tree_area = tree_area;
     app.file_area = file_area;
+    app.body_height = usize::from(body.height);
 
     // Paging moves by one screenful of the focused pane.
     let pane = if app.nav.focus == Focus::Tree {
@@ -48,12 +47,135 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     draw_status(frame, status, app);
     match &app.mode {
         Mode::Help { scroll } => draw_help(frame, app, *scroll),
-        Mode::Conflict { path } => draw_conflict(frame, path),
+        Mode::Conflict { path } => draw_conflict(frame, path, app.theme),
+        Mode::Find(f) => draw_find(frame, f, app.theme),
+        Mode::Preview(p) => draw_preview(frame, body, p, app.theme),
         _ => {}
     }
 }
 
-fn draw_progress(frame: &mut Frame, area: Rect, job: &super::ops::RunningJob) {
+fn draw_find(frame: &mut Frame, f: &super::find::Find, th: Theme) {
+    let area = frame.area();
+    let w = area.width.saturating_sub(8).min(90);
+    let h = area.height.saturating_sub(4).min(24);
+    if w < 10 || h < 5 {
+        return;
+    }
+    let popup = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    frame.render_widget(Clear, popup);
+    let footer = format!(
+        " {} of {} · ↑↓ select · Enter go · Esc close ",
+        f.results.len(),
+        f.candidates.len()
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(th.accent))
+        .title(Span::styled(" Find ", Style::new().fg(th.accent).bold()))
+        .title_bottom(Line::from(footer).right_aligned());
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let [input, list] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
+    let prompt = "> ";
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(prompt, Style::new().fg(th.accent).bold()),
+            Span::raw(f.query.clone()),
+        ]),
+        input,
+    );
+    let x = input.x + (prompt.width() + f.query.width()) as u16;
+    frame.set_cursor_position(Position::new(
+        x.min(input.right().saturating_sub(1)),
+        input.y,
+    ));
+
+    let height = usize::from(list.height);
+    let offset = f.selected.saturating_sub(height.saturating_sub(1));
+    let width = usize::from(list.width);
+    let lines: Vec<Line> = f
+        .results
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(height)
+        .map(|(i, &c)| {
+            let hit = &f.candidates[c];
+            let sep = std::path::MAIN_SEPARATOR;
+            let label = if hit.is_dir {
+                format!("{}{sep}", hit.rel)
+            } else {
+                hit.rel.clone()
+            };
+            let text = fit(&truncate_left(&label, width), width);
+            let style = if i == f.selected {
+                cursor_style(true, th)
+            } else if hit.is_dir {
+                Style::new().bold()
+            } else {
+                Style::new()
+            };
+            Line::styled(text, style)
+        })
+        .collect();
+    if lines.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from("No matches. Only folders already read are searched; press * first to read everything.").dim()),
+            list,
+        );
+    } else {
+        frame.render_widget(Paragraph::new(lines), list);
+    }
+}
+
+fn draw_preview(frame: &mut Frame, area: Rect, p: &super::preview::Preview, th: Theme) {
+    frame.render_widget(Clear, area);
+    let name = p
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut title = format!(" {name} ");
+    if let Some(n) = &p.note {
+        title.push_str(&format!("· {n} "));
+    }
+    let footer = format!(
+        " {}/{} · ↑↓ PgUp PgDn Home End · any other key closes ",
+        (p.scroll + 1).min(p.lines.len()),
+        p.lines.len()
+    );
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(th.accent))
+        .title(Span::styled(title, Style::new().fg(th.accent).bold()))
+        .title_bottom(Line::from(footer).right_aligned());
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let num_w = p.lines.len().max(1).to_string().len();
+    let text_w = usize::from(inner.width).saturating_sub(num_w + 1);
+    let lines: Vec<Line> = p
+        .lines
+        .iter()
+        .enumerate()
+        .skip(p.scroll)
+        .take(usize::from(inner.height))
+        .map(|(i, l)| {
+            Line::from(vec![
+                Span::styled(format!("{:>num_w$} ", i + 1), Style::new().dim()),
+                Span::raw(truncate(l, text_w)),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_progress(frame: &mut Frame, area: Rect, job: &super::ops::RunningJob, th: Theme) {
     let p = &job.progress;
     let pct = (p.fraction() * 100.0).round().clamp(0.0, 100.0) as usize;
     const BAR: usize = 20;
@@ -70,8 +192,8 @@ fn draw_progress(frame: &mut Frame, area: Rect, job: &super::ops::RunningJob) {
     let name = truncate(&name, usize::from(area.width).saturating_sub(used + 1));
     frame.render_widget(
         Line::from(vec![
-            Span::styled(head, Style::new().fg(ACCENT).bold()),
-            Span::styled("█".repeat(filled), Style::new().fg(ACCENT)),
+            Span::styled(head, Style::new().fg(th.accent).bold()),
+            Span::styled("█".repeat(filled), Style::new().fg(th.accent)),
             Span::styled("░".repeat(BAR - filled), Style::new().dim()),
             Span::raw(tail),
             Span::raw(name),
@@ -82,7 +204,7 @@ fn draw_progress(frame: &mut Frame, area: Rect, job: &super::ops::RunningJob) {
     );
 }
 
-fn draw_conflict(frame: &mut Frame, path: &std::path::Path) {
+fn draw_conflict(frame: &mut Frame, path: &std::path::Path, th: Theme) {
     let area = frame.area();
     let w = area.width.saturating_sub(4).min(64);
     let h = 7.min(area.height);
@@ -95,10 +217,10 @@ fn draw_conflict(frame: &mut Frame, path: &std::path::Path) {
     frame.render_widget(Clear, popup);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(Color::Yellow))
+        .border_style(Style::new().fg(th.warning))
         .title(Span::styled(
             " Already exists ",
-            Style::new().fg(Color::Yellow).bold(),
+            Style::new().fg(th.warning).bold(),
         ));
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
@@ -111,7 +233,7 @@ fn draw_conflict(frame: &mut Frame, path: &std::path::Path) {
         .parent()
         .map(|d| d.display().to_string())
         .unwrap_or_default();
-    let key = |k: &'static str| Span::styled(k, Style::new().fg(ACCENT).bold());
+    let key = |k: &'static str| Span::styled(k, Style::new().fg(th.accent).bold());
     let lines = vec![
         Line::from(truncate(&name, inner_w)).bold(),
         Line::from(truncate_left(&format!("in {dir}"), inner_w)).dim(),
@@ -146,6 +268,7 @@ pub(crate) fn sort_label(nav: &Navigator) -> String {
 }
 
 fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
+    let th = app.theme;
     let mut right = format!(" sort: {} ", sort_label(&app.nav));
     if !app.nav.tags.is_empty() {
         right = format!(" {} tagged │{right}", app.nav.tags.len());
@@ -157,7 +280,7 @@ fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
     let path = truncate_left(&app.nav.current_dir().display().to_string(), path_w);
     frame.render_widget(
         Line::from(vec![
-            Span::styled(brand, Style::new().bold().fg(Color::Black).bg(ACCENT)),
+            Span::styled(brand, Style::new().bold().fg(th.cursor_fg).bg(th.accent)),
             Span::raw(" "),
             Span::raw(path).bold(),
         ]),
@@ -166,14 +289,14 @@ fn draw_title(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Line::from(right).dim(), r);
 }
 
-fn pane_block(title: String, focused: bool) -> Block<'static> {
+fn pane_block(title: String, focused: bool, th: Theme) -> Block<'static> {
     let border = if focused {
-        Style::new().fg(ACCENT)
+        Style::new().fg(th.accent)
     } else {
         Style::new().dim()
     };
     let title_style = if focused {
-        Style::new().fg(ACCENT).bold()
+        Style::new().fg(th.accent).bold()
     } else {
         Style::new().bold()
     };
@@ -183,9 +306,9 @@ fn pane_block(title: String, focused: bool) -> Block<'static> {
         .title(Span::styled(title, title_style))
 }
 
-fn cursor_style(focused: bool) -> Style {
+fn cursor_style(focused: bool, th: Theme) -> Style {
     if focused {
-        Style::new().fg(Color::Black).bg(ACCENT)
+        Style::new().fg(th.cursor_fg).bg(th.accent)
     } else {
         Style::new().add_modifier(Modifier::REVERSED | Modifier::DIM)
     }
@@ -205,8 +328,9 @@ fn scroll(offset: usize, cursor: usize, height: usize) -> usize {
 }
 
 fn draw_tree(frame: &mut Frame, area: Rect, app: &mut App) {
+    let th = app.theme;
     let focused = app.nav.focus == Focus::Tree;
-    let block = pane_block(" Tree ".into(), focused);
+    let block = pane_block(" Tree ".into(), focused, th);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -238,13 +362,13 @@ fn draw_tree(frame: &mut Frame, area: Rect, app: &mut App) {
             let mut style = Style::new();
             if let LoadState::Failed(_) = node.state {
                 name.push_str(" (unreadable)");
-                style = style.fg(Color::Red);
+                style = style.fg(th.error);
             }
             if node.entry.hidden {
                 style = style.dim();
             }
             if i == row {
-                style = cursor_style(focused);
+                style = cursor_style(focused, th);
             }
             Line::from(vec![
                 Span::raw(prefix).dim(),
@@ -283,6 +407,7 @@ fn tree_prefix(tree: &Tree, id: NodeId) -> String {
 }
 
 fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
+    let th = app.theme;
     let focused = app.nav.focus == Focus::Files;
     let files = app.nav.files();
     let mut title = format!(" Files ({}) ", files.len());
@@ -292,7 +417,7 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
     if !app.filter_text.is_empty() {
         title.push_str(&format!("· {} ", app.filter_text));
     }
-    let block = pane_block(title, focused);
+    let block = pane_block(title, focused, th);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -301,7 +426,7 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
         let (msg, style) = match &node.state {
             LoadState::Failed(e) => (
                 format!("Can't read this directory: {e}"),
-                Style::new().fg(Color::Red),
+                Style::new().fg(th.error),
             ),
             _ if !app.filter_text.is_empty() => (
                 format!("No files match {}", app.filter_text),
@@ -340,12 +465,12 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
             } else {
                 e.name.clone()
             };
-            let mut style = entry_style(e);
+            let mut style = entry_style(e, th);
             if tagged {
-                style = style.fg(TAGGED).bold();
+                style = style.fg(th.tagged).bold();
             }
             if i == cursor {
-                style = cursor_style(focused);
+                style = cursor_style(focused, th);
             }
             let size = match e.kind {
                 EntryKind::File => human_size(e.size),
@@ -367,10 +492,10 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
     frame.render_widget(Paragraph::new(lines), inner);
 }
 
-fn entry_style(e: &Entry) -> Style {
+fn entry_style(e: &Entry, th: Theme) -> Style {
     let s = match e.kind {
-        EntryKind::Symlink { .. } => Style::new().fg(Color::Cyan),
-        EntryKind::Other => Style::new().fg(Color::Magenta),
+        EntryKind::Symlink { .. } => Style::new().fg(th.link),
+        EntryKind::Other => Style::new().fg(th.special),
         _ => Style::new(),
     };
     if e.hidden { s.dim() } else { s }
@@ -422,12 +547,13 @@ fn draw_info(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
+    let th = app.theme;
     if let Mode::Prompt(p) = &app.mode {
         let label = format!(" {}: ", p.kind.label());
         let before: String = p.input.chars().take(p.cursor).collect();
         frame.render_widget(
             Line::from(vec![
-                Span::styled(label.clone(), Style::new().fg(ACCENT).bold()),
+                Span::styled(label.clone(), Style::new().fg(th.accent).bold()),
                 Span::raw(p.input.clone()),
             ]),
             area,
@@ -441,11 +567,11 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
             Line::from(vec![
                 Span::styled(
                     format!(" {} ", c.question),
-                    Style::new().fg(Color::Yellow).bold(),
+                    Style::new().fg(th.warning).bold(),
                 ),
-                Span::styled("y", Style::new().fg(ACCENT).bold()),
+                Span::styled("y", Style::new().fg(th.accent).bold()),
                 Span::raw(" yes  "),
-                Span::styled("n", Style::new().fg(ACCENT).bold()),
+                Span::styled("n", Style::new().fg(th.accent).bold()),
                 Span::raw(" no"),
             ]),
             area,
@@ -453,14 +579,14 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         return;
     }
     if let Some(job) = &app.job {
-        draw_progress(frame, area, job);
+        draw_progress(frame, area, job, app.theme);
         return;
     }
     if let Some((msg, error)) = &app.message {
         let style = if *error {
-            Style::new().fg(Color::Red).bold()
+            Style::new().fg(th.error).bold()
         } else {
-            Style::new().fg(ACCENT)
+            Style::new().fg(th.accent)
         };
         frame.render_widget(Line::styled(format!(" {msg}"), style), area);
         return;
@@ -478,13 +604,14 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     ];
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in hints {
-        spans.push(Span::styled(*k, Style::new().fg(ACCENT).bold()));
+        spans.push(Span::styled(*k, Style::new().fg(th.accent).bold()));
         spans.push(Span::raw(format!(" {d}  ")));
     }
     frame.render_widget(Line::from(spans), area);
 }
 
 fn draw_help(frame: &mut Frame, app: &App, scroll: usize) {
+    let th = app.theme;
     let area = frame.area();
     let w = area.width.saturating_sub(8).min(84);
     let h = area.height.saturating_sub(4);
@@ -497,8 +624,8 @@ fn draw_help(frame: &mut Frame, app: &App, scroll: usize) {
     frame.render_widget(Clear, popup);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(ACCENT))
-        .title(Span::styled(" Keys ", Style::new().fg(ACCENT).bold()))
+        .border_style(Style::new().fg(th.accent))
+        .title(Span::styled(" Keys ", Style::new().fg(th.accent).bold()))
         .title_bottom(Line::from(" ↑↓ scroll · any other key closes ").right_aligned());
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
@@ -518,7 +645,7 @@ fn draw_help(frame: &mut Frame, app: &App, scroll: usize) {
                 keys.join(", ")
             };
             Line::from(vec![
-                Span::styled(fit(&keys, 18), Style::new().fg(ACCENT).bold()),
+                Span::styled(fit(&keys, 18), Style::new().fg(th.accent).bold()),
                 Span::raw(c.help()),
             ])
         })

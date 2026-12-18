@@ -18,13 +18,37 @@ use ratatui::crossterm::execute;
 
 use app::{App, Control};
 
-const USAGE: &str = "usage: mytree [dir] | --check | --log <dir> | --keys";
+const USAGE: &str = "usage: mytree [dir]
+       mytree --init-config   write a starter config file
+       mytree --config-path   show where the config file lives
+       mytree --keys          list key bindings
+       mytree --log <dir>     read a folder tree and print totals
+       mytree --check         terminal check screen
+       mytree --version";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [] => run_file_manager(PathBuf::from(".")),
         [flag] if flag == "--check" => run_terminal_check(),
+        [flag] if flag == "--version" || flag == "-V" => {
+            println!("mytree {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        [flag] if flag == "--config-path" => {
+            match mytree::config::path() {
+                Some(p) => println!("{}", p.display()),
+                None => println!("no config location on this system"),
+            }
+            Ok(())
+        }
+        [flag] if flag == "--init-config" => {
+            let path = mytree::config::path()
+                .ok_or_else(|| anyhow::anyhow!("no config location on this system"))?;
+            mytree::config::init(&path)?;
+            println!("wrote {}", path.display());
+            Ok(())
+        }
         [flag, dir] if flag == "--log" => log_headless(PathBuf::from(dir)),
         [flag] if flag == "--keys" => {
             print_keys();
@@ -67,9 +91,9 @@ fn log_headless(dir: PathBuf) -> Result<()> {
 /// Print the default key bindings.
 fn print_keys() {
     use mytree::command::Command;
-    use mytree::keymap::Keymap;
 
-    let km = Keymap::default();
+    // Show the bindings in effect, including remaps from the config file.
+    let km = mytree::config::load(mytree::config::path().as_deref()).keymap;
     for &cmd in Command::ALL {
         let keys: Vec<String> = km.keys_for(cmd).iter().map(ToString::to_string).collect();
         println!("{:<16} {:<44} {}", keys.join(", "), cmd.help(), cmd.name());
@@ -95,6 +119,7 @@ fn run_file_manager(start: PathBuf) -> Result<()> {
     // Open before entering the alternate screen so errors print normally.
     let mut app = Fm::new(Arc::new(LocalFs), &start)
         .map_err(|e| anyhow::anyhow!("can't open {}: {e}", start.display()))?;
+    app.apply_config(mytree::config::load(mytree::config::path().as_deref()));
     with_terminal(|terminal| {
         let mut dirty = true;
         loop {
