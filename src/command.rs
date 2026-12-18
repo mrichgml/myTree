@@ -39,6 +39,8 @@ commands! {
     LogBranch => "log-branch", "Read every directory under the cursor";
     ToggleHidden => "toggle-hidden", "Show or hide hidden files";
     SwitchPane => "switch-pane", "Switch between tree and file list";
+    SplitNarrower => "split-narrower", "Make the tree pane narrower";
+    SplitWider => "split-wider", "Make the tree pane wider";
     ToggleTag => "toggle-tag", "Tag or untag the current file";
     TagAll => "tag-all", "Tag all files in the list";
     UntagAll => "untag-all", "Untag all files in the list";

@@ -7,16 +7,23 @@ backend.
 
 ## Status
 
-**Phase 1: core model.** The tree model, local-disk VFS, sorting,
-filespecs, tagging, key bindings and command dispatch are in place and tested
-headless. The interactive screen is still the phase 0 terminal check; the
-real tree and file list UI arrives in phase 2.
+**Phase 2: MVP screen.** Browse with a directory tree on the left and the
+file list on the right. Tag files across directories, filter by filespec,
+flatten a branch into one list, jump to any path and change sort order. File
+operations (copy, move, delete) arrive in phase 3.
 
 ```sh
-mytree               # phase 0 terminal check screen
+mytree [dir]         # open the file manager (current directory by default)
+mytree --check       # phase 0 terminal check screen
 mytree --log <dir>   # read every directory under <dir> and print totals
 mytree --keys        # list the default key bindings
 ```
+
+Main keys: arrows or `hjkl` to move and expand, `Tab` switch pane, `Space`
+tag, `a`/`u`/`i` tag all, untag all, invert, `Ctrl+t` tag by filespec, `f`
+filter, `b` branch view, `g` go to path, `s` sort, `*` log every directory
+below, `.` hidden files, `[`/`]` resize panes, `?` all keys, `q` quit. The
+mouse wheel scrolls and clicks select.
 
 See the [project plan](https://claude.ai/artifact/X7wEuXXTBCXbWWCxniG3jE) for
 the architecture, feature milestones and phases.
@@ -33,7 +40,8 @@ the architecture, feature milestones and phases.
 | `src/core/tags.rs` | Tags kept as full paths, so they work across directories |
 | `src/command.rs` | Every user action as a named command |
 | `src/keymap.rs` | Key chord parsing and default bindings |
-| `src/app.rs`, `src/ui.rs` | Phase 0 terminal check screen |
+| `src/tui/` | The interactive screen: input handling, rendering, formatting |
+| `src/app.rs`, `src/ui.rs` | Phase 0 terminal check screen (`--check`) |
 
 ## Build and run
 

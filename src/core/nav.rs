@@ -1,13 +1,16 @@
 //! Navigation state and command dispatch for the tree and file list. The UI
 //! (phase 2) renders from this and forwards commands to [`Navigator::apply`].
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use super::filespec::Filespec;
+use super::sort::SortKey;
 use super::tags::TagSet;
 use super::tree::{NodeId, Tree};
 use crate::command::Command;
-use crate::vfs::Entry;
+use crate::vfs::{Entry, Vfs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -30,6 +33,8 @@ pub struct Navigator {
     pub focus: Focus,
     /// Rows moved by PageUp/PageDown; the UI sets this from the pane height.
     pub page: usize,
+    /// Show every file under the current directory in one flat list.
+    pub branch_view: bool,
     cursor: NodeId,
     file_cursor: usize,
 }
@@ -44,6 +49,7 @@ impl Navigator {
             filter: Filespec::all(),
             focus: Focus::Tree,
             page: 20,
+            branch_view: false,
             cursor: root,
             file_cursor: 0,
         }
@@ -61,12 +67,19 @@ impl Navigator {
         &self.tree.node(self.cursor).entry.path
     }
 
-    /// Files of the current directory after the filter.
+    /// Files of the current directory (or the whole branch, in branch view)
+    /// after the filter.
     pub fn files(&self) -> Vec<&Entry> {
-        self.tree
-            .files(self.cursor)
-            .filter(|e| self.filter.matches(&e.name))
-            .collect()
+        let keep = |e: &&Entry| self.filter.matches(&e.name);
+        if self.branch_view {
+            self.tree
+                .branch_files(self.cursor)
+                .into_iter()
+                .filter(keep)
+                .collect()
+        } else {
+            self.tree.files(self.cursor).filter(keep).collect()
+        }
     }
 
     pub fn current_file(&self) -> Option<&Entry> {
@@ -95,6 +108,31 @@ impl Navigator {
                 self.tree_command(cmd)
             }
             ToggleTag | TagAll | UntagAll | InvertTags => self.tag_command(cmd),
+            BranchView => {
+                self.branch_view = !self.branch_view;
+                if self.branch_view {
+                    // Branch view lists everything below, so read it all.
+                    self.tree.log_branch(self.cursor, |_| true);
+                }
+                self.file_cursor = 0;
+            }
+            CycleSort => {
+                self.tree.sort.key = match self.tree.sort.key {
+                    SortKey::Name => SortKey::Extension,
+                    SortKey::Extension => SortKey::Size,
+                    SortKey::Size => SortKey::Modified,
+                    SortKey::Modified => SortKey::Name,
+                };
+                // Size and date read best largest/newest first.
+                self.tree.sort.descending =
+                    matches!(self.tree.sort.key, SortKey::Size | SortKey::Modified);
+                self.tree.resort();
+            }
+            Refresh => {
+                self.tree.reload(self.cursor);
+                self.reveal_cursor();
+                self.clamp_file_cursor();
+            }
             other => return Outcome::Unhandled(other),
         }
         Outcome::Handled
@@ -172,7 +210,10 @@ impl Navigator {
                     }
                     None if self.focus == Focus::Tree => {
                         let files: Vec<Entry> = self.files().into_iter().cloned().collect();
-                        self.tags.invert(&files);
+                        // Tag the directory's files; if they all were, untag them.
+                        if self.tags.tag_matching(&files, &Filespec::all()) == 0 {
+                            self.tags.untag_matching(&files, &Filespec::all());
+                        }
                     }
                     None => {}
                 }
@@ -193,6 +234,28 @@ impl Navigator {
         }
     }
 
+    /// Select a row of the tree pane by its index among visible directories
+    /// (used for mouse clicks). Out-of-range indexes are ignored.
+    pub fn select_tree_row(&mut self, index: usize) {
+        if let Some(&id) = self.tree.visible().get(index) {
+            self.focus = Focus::Tree;
+            self.select_dir(id);
+        }
+    }
+
+    /// Select a row of the file list (used for mouse clicks).
+    pub fn select_file_row(&mut self, index: usize) {
+        if index < self.files().len() {
+            self.focus = Focus::Files;
+            self.file_cursor = index;
+        }
+    }
+
+    /// Index of the cursor among the tree pane's visible rows.
+    pub fn tree_row(&self) -> usize {
+        self.tree_index()
+    }
+
     /// Set the filter for the file list (empty string shows everything).
     pub fn set_filter(&mut self, spec: &str) {
         self.filter = Filespec::parse(spec);
@@ -203,6 +266,33 @@ impl Navigator {
     pub fn tag_by_spec(&mut self, spec: &str) -> usize {
         let files: Vec<Entry> = self.files().into_iter().cloned().collect();
         self.tags.tag_matching(&files, &Filespec::parse(spec))
+    }
+
+    /// Jump to a directory. Inside the current tree it expands the way
+    /// there; elsewhere it opens a new tree rooted at `path`. Tags are kept.
+    pub fn go_to(&mut self, vfs: Arc<dyn Vfs>, path: &Path) -> io::Result<()> {
+        let path = std::path::absolute(path)?;
+        if let Some(id) = self.tree.locate(&path) {
+            self.select_dir(id);
+            self.focus = Focus::Tree;
+            return Ok(());
+        }
+        let mut tree = Tree::open(vfs, &path)?;
+        tree.sort = self.tree.sort;
+        tree.show_hidden = self.tree.show_hidden;
+        let tags = std::mem::take(&mut self.tags);
+        *self = Navigator {
+            tags,
+            filter: self.filter.clone(),
+            page: self.page,
+            ..Navigator::new(tree)
+        };
+        Ok(())
+    }
+
+    /// The root of the current tree.
+    pub fn root_path(&self) -> PathBuf {
+        self.tree.node(self.tree.root()).entry.path.clone()
     }
 
     fn select_dir(&mut self, id: NodeId) {
@@ -312,5 +402,45 @@ mod tests {
         nav.apply(Command::InvertTags);
         assert_eq!(nav.tags.len(), 1);
         assert_eq!(nav.tag_by_spec("*.md"), 1);
+    }
+
+    #[test]
+    fn branch_view_sort_and_go_to() {
+        use crate::vfs::LocalFs;
+        let t = fixture();
+        let mut nav = Navigator::new(open(&t));
+        nav.apply(Command::BranchView);
+        let names: Vec<_> = nav.files().iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["top.md", "x.txt", "deep.rs"]);
+        nav.apply(Command::BranchView);
+        assert_eq!(nav.files().len(), 1);
+
+        nav.apply(Command::CycleSort);
+        assert_eq!(nav.tree.sort.key, SortKey::Extension);
+
+        nav.go_to(Arc::new(LocalFs), &t.path().join("a/b")).unwrap();
+        assert_eq!(name(&nav), "b");
+        nav.apply(Command::SwitchPane);
+        nav.apply(Command::ToggleTag);
+        nav.go_to(Arc::new(LocalFs), &t.path().join("a/b")).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        nav.go_to(Arc::new(LocalFs), other.path()).unwrap();
+        assert_eq!(nav.root_path(), std::path::absolute(other.path()).unwrap());
+        assert_eq!(nav.tags.len(), 1, "tags survive re-rooting");
+        assert!(
+            nav.go_to(Arc::new(LocalFs), &t.path().join("nope"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn tagging_in_tree_pane_toggles_whole_directory() {
+        let t = fixture();
+        let mut nav = Navigator::new(open(&t));
+        nav.apply(Command::CursorDown); // a
+        nav.apply(Command::ToggleTag);
+        assert_eq!(nav.tags.len(), 1);
+        nav.apply(Command::ToggleTag);
+        assert!(nav.tags.is_empty());
     }
 }
