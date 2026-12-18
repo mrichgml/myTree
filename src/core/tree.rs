@@ -2,8 +2,9 @@
 //! so a drive with millions of entries shows its first level instantly.
 //! Each loaded node also keeps its (sorted) files for the file list.
 
+use std::collections::HashMap;
 use std::io;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::sync::Arc;
 
 use super::sort::SortSpec;
@@ -132,6 +133,106 @@ impl Tree {
         node.state = LoadState::Loaded;
     }
 
+    /// Re-read a loaded directory. Child directories that still exist keep
+    /// their node (and so their expansion state and loaded subtree); ones that
+    /// vanished are unlinked. Unloaded or failed nodes are simply loaded.
+    pub fn reload(&mut self, id: NodeId) {
+        if self.nodes[id.0].state != LoadState::Loaded {
+            self.nodes[id.0].state = LoadState::NotLoaded;
+            self.load(id);
+            return;
+        }
+        let path = self.nodes[id.0].entry.path.clone();
+        let entries = match self.vfs.list(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                let n = &mut self.nodes[id.0];
+                n.state = LoadState::Failed(e.to_string());
+                n.children.clear();
+                n.files.clear();
+                return;
+            }
+        };
+        let (mut dirs, mut files): (Vec<Entry>, Vec<Entry>) =
+            entries.into_iter().partition(Entry::is_dir);
+        self.sort.sort(&mut dirs);
+        self.sort.sort(&mut files);
+
+        let mut existing: HashMap<String, NodeId> = self.nodes[id.0]
+            .children
+            .iter()
+            .map(|&c| (self.nodes[c.0].entry.name.clone(), c))
+            .collect();
+        let depth = self.nodes[id.0].depth + 1;
+        let mut children = Vec::with_capacity(dirs.len());
+        for entry in dirs {
+            match existing.remove(&entry.name) {
+                Some(c) => {
+                    self.nodes[c.0].entry = entry;
+                    children.push(c);
+                }
+                None => {
+                    children.push(NodeId(self.nodes.len()));
+                    self.nodes.push(Node {
+                        entry,
+                        parent: Some(id),
+                        depth,
+                        children: Vec::new(),
+                        files: Vec::new(),
+                        state: LoadState::NotLoaded,
+                        expanded: false,
+                    });
+                }
+            }
+        }
+        let n = &mut self.nodes[id.0];
+        n.children = children;
+        n.files = files;
+    }
+
+    /// Re-sort every loaded node after `sort` changes.
+    pub fn resort(&mut self) {
+        let sort = self.sort;
+        for i in 0..self.nodes.len() {
+            let mut children = std::mem::take(&mut self.nodes[i].children);
+            children.sort_by(|a, b| sort.compare(&self.nodes[a.0].entry, &self.nodes[b.0].entry));
+            let n = &mut self.nodes[i];
+            n.children = children;
+            sort.sort(&mut n.files);
+        }
+    }
+
+    /// Find a loaded child directory by name. Exact match first, then a
+    /// case-insensitive one (Windows and macOS paths are case-insensitive).
+    pub fn find_child(&self, id: NodeId, name: &str) -> Option<NodeId> {
+        let kids = &self.nodes[id.0].children;
+        kids.iter()
+            .copied()
+            .find(|&c| self.nodes[c.0].entry.name == name)
+            .or_else(|| {
+                kids.iter()
+                    .copied()
+                    .find(|&c| self.nodes[c.0].entry.name.eq_ignore_ascii_case(name))
+            })
+    }
+
+    /// Load and expand the directories leading to `path` and return its node,
+    /// or `None` if `path` is outside this tree or does not exist in it.
+    pub fn locate(&mut self, path: &Path) -> Option<NodeId> {
+        let root_path = self.nodes[0].entry.path.clone();
+        let rel = path.strip_prefix(&root_path).ok()?;
+        let mut id = self.root();
+        for comp in rel.components() {
+            let Component::Normal(name) = comp else {
+                continue;
+            };
+            self.expand(id);
+            id = self.find_child(id, &name.to_string_lossy())?;
+        }
+        self.load(id);
+        Some(id)
+    }
+
     pub fn expand(&mut self, id: NodeId) {
         self.load(id);
         self.nodes[id.0].expanded = true;
@@ -150,7 +251,8 @@ impl Tree {
         }
     }
 
-    fn is_shown(&self, id: NodeId) -> bool {
+    /// Whether a node passes the hidden-files setting.
+    pub fn is_shown(&self, id: NodeId) -> bool {
         self.show_hidden || !self.nodes[id.0].entry.hidden
     }
 
@@ -382,5 +484,50 @@ pub(crate) mod tests {
         if locked_out {
             assert_eq!(s.errors, 1);
         }
+    }
+
+    #[test]
+    fn reload_keeps_expanded_children_and_sees_changes() {
+        let t = fixture();
+        let mut tree = open(&t);
+        let a = tree
+            .locate(&t.path().join("a/b"))
+            .and_then(|b| tree.node(b).parent)
+            .unwrap();
+        assert!(tree.node(a).expanded);
+        fs::create_dir(t.path().join("new")).unwrap();
+        fs::remove_dir_all(t.path().join("c")).unwrap();
+        fs::write(t.path().join("added.txt"), b"").unwrap();
+        tree.reload(tree.root());
+        let root = tree.node(tree.root());
+        let names: Vec<_> = root
+            .children
+            .iter()
+            .map(|&c| tree.node(c).entry.name.as_str())
+            .collect();
+        assert!(names.contains(&"new") && !names.contains(&"c"));
+        assert!(root.children.contains(&a), "existing node reused");
+        assert!(tree.node(a).expanded);
+        assert!(root.files.iter().any(|f| f.name == "added.txt"));
+    }
+
+    #[test]
+    fn locate_and_resort() {
+        let t = fixture();
+        let mut tree = open(&t);
+        let b = tree.locate(&t.path().join("a").join("b")).unwrap();
+        assert_eq!(tree.node(b).entry.name, "b");
+        assert_eq!(tree.node(b).state, LoadState::Loaded);
+        assert!(tree.locate(&t.path().join("missing")).is_none());
+        assert!(tree.locate(Path::new("/definitely/elsewhere")).is_none());
+        assert_eq!(tree.locate(t.path()), Some(tree.root()));
+
+        tree.sort.descending = true;
+        tree.resort();
+        let root = tree.node(tree.root());
+        assert_eq!(
+            tree.node(*root.children.last().unwrap()).entry.name,
+            ".hidden"
+        );
     }
 }

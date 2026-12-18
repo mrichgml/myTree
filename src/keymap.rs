@@ -206,6 +206,8 @@ const DEFAULTS: &[(&str, Command)] = &[
     ("*", Command::LogBranch),
     (".", Command::ToggleHidden),
     ("Tab", Command::SwitchPane),
+    ("[", Command::SplitNarrower),
+    ("]", Command::SplitWider),
     ("Space", Command::ToggleTag),
     ("t", Command::ToggleTag),
     ("a", Command::TagAll),

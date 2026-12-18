@@ -1,9 +1,8 @@
 //! myTree: a keyboard-driven console file manager.
 //!
-//! The default screen is still the phase 0 terminal check, which proves that
-//! drawing, key and mouse input, resize handling and wide-character rendering
-//! behave the same on Windows, macOS and Linux. `--log <dir>` exercises the
-//! phase 1 tree model headless.
+//! `mytree [dir]` opens the file manager. `--check` shows the phase 0
+//! terminal check screen, `--log <dir>` logs a tree headless and `--keys`
+//! prints the key bindings.
 
 mod app;
 mod ui;
@@ -19,12 +18,13 @@ use ratatui::crossterm::execute;
 
 use app::{App, Control};
 
-const USAGE: &str = "usage: mytree [--log <dir>] [--keys]";
+const USAGE: &str = "usage: mytree [dir] | --check | --log <dir> | --keys";
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
-        [] => run_terminal_check(),
+        [] => run_file_manager(PathBuf::from(".")),
+        [flag] if flag == "--check" => run_terminal_check(),
         [flag, dir] if flag == "--log" => log_headless(PathBuf::from(dir)),
         [flag] if flag == "--keys" => {
             print_keys();
@@ -34,6 +34,7 @@ fn main() -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
+        [dir] if !dir.starts_with('-') => run_file_manager(PathBuf::from(dir)),
         _ => anyhow::bail!("{USAGE}"),
     }
 }
@@ -75,18 +76,38 @@ fn print_keys() {
     }
 }
 
-fn run_terminal_check() -> Result<()> {
+/// Run a full-screen loop: set up the terminal, run `body`, always restore.
+fn with_terminal(body: impl FnOnce(&mut ratatui::DefaultTerminal) -> Result<()>) -> Result<()> {
     // ratatui::init enters the alternate screen, enables raw mode and installs
     // a panic hook that restores the terminal before printing the panic.
     let mut terminal = ratatui::init();
     execute!(stdout(), EnableMouseCapture)?;
-
-    let result = run(&mut terminal);
-
-    // Always restore, even if the loop returned an error.
+    let result = body(&mut terminal);
     let _ = execute!(stdout(), DisableMouseCapture);
     ratatui::restore();
     result
+}
+
+fn run_file_manager(start: PathBuf) -> Result<()> {
+    use mytree::tui::{self, App as Fm, Control as FmControl};
+    use mytree::vfs::LocalFs;
+
+    // Open before entering the alternate screen so errors print normally.
+    let mut app = Fm::new(Arc::new(LocalFs), &start)
+        .map_err(|e| anyhow::anyhow!("can't open {}: {e}", start.display()))?;
+    with_terminal(|terminal| {
+        loop {
+            terminal.draw(|frame| tui::draw(frame, &mut app))?;
+            let ev = event::read()?;
+            if app.handle_event(&ev) == FmControl::Quit {
+                return Ok(());
+            }
+        }
+    })
+}
+
+fn run_terminal_check() -> Result<()> {
+    with_terminal(run)
 }
 
 fn run(terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
