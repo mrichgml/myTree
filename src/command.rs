@@ -50,6 +50,7 @@ commands! {
     BranchView => "branch-view", "Show all files under the current directory";
     GoToPath => "go-to-path", "Jump to a path";
     FuzzyFind => "fuzzy-find", "Fuzzy find in the tree";
+    Preview => "preview", "View the current file";
     CycleSort => "cycle-sort", "Change sort order";
     Copy => "copy", "Copy current file";
     Move => "move", "Move current file";

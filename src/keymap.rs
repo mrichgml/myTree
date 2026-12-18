@@ -218,6 +218,8 @@ const DEFAULTS: &[(&str, Command)] = &[
     ("b", Command::BranchView),
     ("g", Command::GoToPath),
     ("/", Command::FuzzyFind),
+    ("v", Command::Preview),
+    ("F3", Command::Preview),
     ("s", Command::CycleSort),
     ("c", Command::Copy),
     ("m", Command::Move),

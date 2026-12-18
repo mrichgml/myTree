@@ -1,7 +1,9 @@
 //! The interactive screen: app state, input handling and rendering.
 
+pub mod find;
 pub mod format;
 mod ops;
+pub mod preview;
 mod view;
 
 use std::io;
@@ -131,6 +133,8 @@ pub enum Mode {
     Conflict {
         path: PathBuf,
     },
+    Find(find::Find),
+    Preview(preview::Preview),
 }
 
 pub struct App {
@@ -146,6 +150,9 @@ pub struct App {
     vfs: Arc<dyn Vfs>,
     /// The background job in progress, if any.
     pub job: Option<ops::RunningJob>,
+    pub theme: crate::theme::Theme,
+    /// Rows available to overlays (preview), from the last frame.
+    pub(crate) body_height: usize,
     // Layout from the last frame, kept for scrolling and mouse hit-testing.
     pub(crate) tree_offset: usize,
     pub(crate) file_offset: usize,
@@ -166,6 +173,8 @@ impl App {
             split: 40,
             vfs,
             job: None,
+            theme: crate::theme::Theme::default(),
+            body_height: 20,
             tree_offset: 0,
             file_offset: 0,
             tree_area: Rect::default(),
@@ -181,10 +190,17 @@ impl App {
                 Control::Continue
             }
             Event::Paste(text) => {
-                if let Mode::Prompt(p) = &mut self.mode {
-                    for c in text.chars().filter(|c| !c.is_control()) {
-                        p.edit(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                match &mut self.mode {
+                    Mode::Prompt(p) => {
+                        for c in text.chars().filter(|c| !c.is_control()) {
+                            p.edit(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                        }
                     }
+                    Mode::Find(f) => {
+                        f.query.extend(text.chars().filter(|c| !c.is_control()));
+                        f.update();
+                    }
+                    _ => {}
                 }
                 Control::Continue
             }
@@ -227,6 +243,23 @@ impl App {
                 self.conflict_key(key);
                 Control::Continue
             }
+            Mode::Find(_) => {
+                self.find_key(key);
+                Control::Continue
+            }
+            Mode::Preview(p) => {
+                let page = self.body_height.saturating_sub(2).max(1);
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => p.scroll_by(-1, page),
+                    KeyCode::Down | KeyCode::Char('j') => p.scroll_by(1, page),
+                    KeyCode::PageUp => p.scroll_by(-(page as isize), page),
+                    KeyCode::PageDown | KeyCode::Char(' ') => p.scroll_by(page as isize, page),
+                    KeyCode::Home | KeyCode::Char('g') => p.scroll_by(isize::MIN / 2, page),
+                    KeyCode::End | KeyCode::Char('G') => p.scroll_by(isize::MAX / 2, page),
+                    _ => self.mode = Mode::Normal,
+                }
+                Control::Continue
+            }
             Mode::Normal => {
                 self.message = None;
                 if key.code == KeyCode::Esc {
@@ -249,6 +282,16 @@ impl App {
     pub fn run(&mut self, cmd: Command) -> Control {
         match cmd {
             Command::Help => self.mode = Mode::Help { scroll: 0 },
+            Command::FuzzyFind => self.mode = Mode::Find(find::Find::new(&self.nav.tree)),
+            Command::Preview => match (self.nav.focus, self.nav.current_file()) {
+                (Focus::Files, Some(e)) => {
+                    self.mode = Mode::Preview(preview::Preview::load(&e.path))
+                }
+                _ => {
+                    self.message =
+                        Some(("Select a file in the file list to preview it".into(), false))
+                }
+            },
             Command::Filter => {
                 self.mode = Mode::Prompt(Prompt::new(PromptKind::Filter, &self.filter_text))
             }
@@ -279,18 +322,94 @@ impl App {
             other => match self.nav.apply(other) {
                 Outcome::Quit => return Control::Quit,
                 Outcome::Handled => self.after_nav(other),
-                Outcome::Unhandled(c) => {
-                    self.message = Some((
-                        format!(
-                            "{} is not available yet (coming in a later phase)",
-                            c.help()
-                        ),
-                        false,
-                    ))
-                }
+                // e.g. expand/collapse while the file list has focus.
+                Outcome::Unhandled(_) => {}
             },
         }
         Control::Continue
+    }
+
+    /// Apply settings from the config file; warnings go to the status bar.
+    pub fn apply_config(&mut self, loaded: crate::config::Loaded) {
+        let g = &loaded.config.general;
+        self.keymap = loaded.keymap;
+        self.theme = loaded.theme;
+        self.split = g.split.clamp(15, 85);
+        self.nav.tree.show_hidden = g.show_hidden;
+        self.nav.tree.sort.key = loaded.sort;
+        self.nav.tree.sort.descending = matches!(
+            loaded.sort,
+            crate::core::sort::SortKey::Size | crate::core::sort::SortKey::Modified
+        );
+        self.nav.tree.resort();
+        if !loaded.warnings.is_empty() {
+            let more = loaded.warnings.len() - 1;
+            let extra = if more > 0 {
+                format!(" (+{more} more)")
+            } else {
+                String::new()
+            };
+            self.message = Some((format!("Config: {}{extra}", loaded.warnings[0]), true));
+        }
+    }
+
+    fn find_key(&mut self, key: KeyEvent) {
+        let Mode::Find(f) = &mut self.mode else {
+            return;
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::Normal,
+            KeyCode::Enter => {
+                let hit = f.selected_hit().cloned();
+                self.mode = Mode::Normal;
+                if let Some(hit) = hit {
+                    self.jump_to(&hit.path, hit.is_dir);
+                }
+            }
+            KeyCode::Up => f.move_selection(-1),
+            KeyCode::Down => f.move_selection(1),
+            KeyCode::Char('p') if ctrl => f.move_selection(-1),
+            KeyCode::Char('n') if ctrl => f.move_selection(1),
+            KeyCode::PageUp => f.move_selection(-10),
+            KeyCode::PageDown => f.move_selection(10),
+            KeyCode::Char('u') if ctrl => {
+                f.query.clear();
+                f.update();
+            }
+            KeyCode::Backspace => {
+                f.query.pop();
+                f.update();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                f.query.push(c);
+                f.update();
+            }
+            _ => {}
+        }
+    }
+
+    /// Put the cursor on a directory, or on a file in its directory's list.
+    fn jump_to(&mut self, path: &Path, is_dir: bool) {
+        if is_dir {
+            self.nav.select_path(path);
+            self.nav.focus = Focus::Tree;
+            return;
+        }
+        let Some(parent) = path.parent() else { return };
+        self.nav.select_path(parent);
+        self.nav.focus = Focus::Files;
+        self.nav.select_file(path);
+        if self.nav.current_file().map(|e| e.path.as_path()) != Some(path) {
+            // A filter or branch view hid it; show the plain folder instead.
+            self.filter_text.clear();
+            self.nav.set_filter("");
+            if self.nav.branch_view {
+                self.nav.apply(Command::BranchView);
+            }
+            self.nav.focus = Focus::Files;
+            self.nav.select_file(path);
+        }
     }
 
     fn after_nav(&mut self, cmd: Command) {

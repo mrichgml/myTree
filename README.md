@@ -7,30 +7,71 @@ backend.
 
 ## Status
 
-**Phase 3: file operations.** Browse with a directory tree on the left and
-the file list on the right, tag files across directories, and copy, move,
-rename, create folders and delete to the Recycle Bin / Trash. Copies and moves
-run in the background with a progress bar; `Esc` cancels, and a cancelled
-copy never leaves a half-written file behind. If a file already exists you
-choose overwrite, skip, overwrite all, skip all or cancel.
+**Phase 4: v0.1.** Browse with a directory tree on the left and the file list
+on the right, tag files across directories, and copy, move, rename, create
+folders and delete to the Recycle Bin / Trash. Copies and moves run in the
+background with a progress bar; `Esc` cancels, and a cancelled copy never
+leaves a half-written file behind. Phase 4 adds a config file with key
+remapping and colour themes, fuzzy find, and a text / hex file viewer.
 
 ```sh
-mytree [dir]         # open the file manager (current directory by default)
-mytree --check       # phase 0 terminal check screen
-mytree --log <dir>   # read every directory under <dir> and print totals
-mytree --keys        # list the default key bindings
+mytree [dir]           # open the file manager (current directory by default)
+mytree --init-config   # write a starter config file
+mytree --config-path   # show where the config file lives
+mytree --keys          # list key bindings (including your remaps)
+mytree --log <dir>     # read every directory under <dir> and print totals
+mytree --check         # terminal check screen
+mytree --version
 ```
 
 Main keys: arrows or `hjkl` to move and expand, `Tab` switch pane, `Space`
 tag, `a`/`u`/`i` tag all, untag all, invert, `Ctrl+t` tag by filespec, `f`
-filter, `b` branch view, `g` go to path, `s` sort, `*` log every directory
-below, `.` hidden files, `[`/`]` resize panes, `?` all keys, `q` quit. The
-mouse wheel scrolls and clicks select.
+filter, `b` branch view, `g` go to path, `/` fuzzy find, `v` or `F3` view the
+file, `s` sort, `*` log every directory below, `.` hidden files, `[`/`]`
+resize panes, `?` all keys, `q` quit. The mouse wheel scrolls and clicks
+select.
 
 File operations act on the item under the cursor (a file in the file list, or
 a folder in the tree): `c` copy, `m` move, `r` rename, `d` delete, `n` new
 folder, `o` open with the default app. With Ctrl they act on every tagged
 file: `Ctrl+c` copy, `Ctrl+x` move, `Ctrl+d` delete.
+
+**Fuzzy find** (`/`) searches every folder and file the tree has read so far
+(press `*` first to read a whole branch). Type to narrow, arrows to pick,
+`Enter` to jump there.
+
+**Viewer** (`v`/`F3`) shows text files with scrolling; binary files show as a
+hex dump. `Esc` or `q` closes it.
+
+## Configuration
+
+The config file is `%APPDATA%\mytree\config.toml` on Windows and
+`~/.config/mytree/config.toml` elsewhere (`$XDG_CONFIG_HOME` is honoured).
+Run `mytree --init-config` to create a commented starter file:
+
+```toml
+[general]
+show_hidden = false   # show dotfiles and hidden files
+split = 40            # tree pane width in percent (15-85)
+sort = "name"         # name | extension | size | date
+theme = "dark"        # dark | light
+
+[keys]                # "key" = "command"; "none" removes a binding
+"Ctrl+q" = "quit"
+"F3" = "preview"
+
+[colors]              # names (red, light-blue, ...) or "#rrggbb"
+accent = "#4ec9b0"    # slots: accent, tagged, cursor-fg, error, warning, link, special
+```
+
+Mistakes in the file never stop myTree from starting; they show as a warning
+in the status bar.
+
+## Releases
+
+Pushing a tag such as `v0.1.0` runs `.github/workflows/release.yml`, which
+builds Windows, macOS and Linux binaries and attaches them to a GitHub
+release.
 
 See the [project plan](https://claude.ai/artifact/X7wEuXXTBCXbWWCxniG3jE) for
 the architecture, feature milestones and phases.
@@ -48,7 +89,8 @@ the architecture, feature milestones and phases.
 | `src/core/tags.rs` | Tags kept as full paths, so they work across directories |
 | `src/command.rs` | Every user action as a named command |
 | `src/keymap.rs` | Key chord parsing and default bindings |
-| `src/tui/` | The interactive screen: input handling, rendering, formatting |
+| `src/config.rs`, `src/theme.rs` | TOML config file, key remaps, colour themes |
+| `src/tui/` | The interactive screen: input handling, rendering, fuzzy find, viewer |
 | `src/app.rs`, `src/ui.rs` | Phase 0 terminal check screen (`--check`) |
 
 ## Build and run

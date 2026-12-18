@@ -170,7 +170,7 @@ fn go_to_and_bad_path_message() {
 }
 
 #[test]
-fn help_overlay_and_unimplemented_command() {
+fn help_overlay_find_and_quit() {
     let t = fixture();
     let mut a = app(&t);
     key(&mut a, KeyCode::Char('?'));
@@ -190,7 +190,8 @@ fn help_overlay_and_unimplemented_command() {
 
     key(&mut a, KeyCode::Char('/'));
     let s = text(&render(&mut a, 100, 20));
-    assert!(s.contains("not available yet"), "{s}");
+    assert!(!s.contains("not available yet"), "{s}");
+    key(&mut a, KeyCode::Esc);
     assert_eq!(key(&mut a, KeyCode::Char('q')), Control::Quit);
 }
 
@@ -446,4 +447,71 @@ fn copy_to_dot_dot_path_refreshes_already_viewed_destination() {
     key(&mut a, KeyCode::Down);
     let names: Vec<_> = a.nav.files().iter().map(|e| e.name.clone()).collect();
     assert_eq!(names, ["日本語.txt"], "destination list was refreshed");
+}
+
+#[test]
+fn fuzzy_find_jumps_to_file() {
+    let t = fixture();
+    let mut a = app(&t);
+    key(&mut a, KeyCode::Char('*')); // read everything so deep files are searchable
+    key(&mut a, KeyCode::Char('/'));
+    chars(&mut a, "deep");
+    let s = text(&render(&mut a, 100, 24));
+    assert!(s.contains(" Find ") && s.contains("deep.rs"), "{s}");
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(a.mode, Mode::Normal);
+    assert_eq!(a.nav.focus, Focus::Files);
+    assert_eq!(a.nav.current_file().unwrap().name, "deep.rs");
+    assert_eq!(a.nav.tree.node(a.nav.cursor()).entry.name, "inner");
+
+    // Directories jump in the tree; Esc closes without moving.
+    key(&mut a, KeyCode::Char('/'));
+    chars(&mut a, "beta");
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(a.nav.focus, Focus::Tree);
+    assert_eq!(a.nav.tree.node(a.nav.cursor()).entry.name, "beta");
+    key(&mut a, KeyCode::Char('/'));
+    key(&mut a, KeyCode::Esc);
+    assert_eq!(a.nav.tree.node(a.nav.cursor()).entry.name, "beta");
+}
+
+#[test]
+fn preview_shows_text_and_closes() {
+    let t = fixture();
+    let mut a = app(&t);
+    key(&mut a, KeyCode::Char('v'));
+    assert!(a.message.as_ref().unwrap().0.contains("Select a file"));
+    key(&mut a, KeyCode::Tab);
+    key(&mut a, KeyCode::Down); // readme.md
+    key(&mut a, KeyCode::Char('v'));
+    let s = text(&render(&mut a, 80, 20));
+    assert!(s.contains(" readme.md ") && s.contains("1 hello"), "{s}");
+    key(&mut a, KeyCode::Down); // scrolling a one-line file stays put
+    assert!(matches!(a.mode, Mode::Preview(_)));
+    key(&mut a, KeyCode::Esc);
+    assert_eq!(a.mode, Mode::Normal);
+}
+
+#[test]
+fn config_applies_theme_keys_and_settings() {
+    let t = fixture();
+    let mut a = app(&t);
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("config.toml");
+    fs::write(
+        &cfg,
+        "[general]\nsplit = 60\nsort = \"size\"\n[keys]\n\"x\" = \"quit\"\n[colors]\naccent = \"#112233\"\n",
+    )
+    .unwrap();
+    a.apply_config(crate::config::load(Some(&cfg)));
+    assert_eq!(a.split, 60);
+    assert_eq!(a.theme.accent, ratatui::style::Color::Rgb(0x11, 0x22, 0x33));
+    let s = text(&render(&mut a, 100, 20));
+    assert!(s.contains("sort: size ↓"), "{s}");
+    assert_eq!(key(&mut a, KeyCode::Char('x')), Control::Quit);
+
+    fs::write(&cfg, "[keys]\n\"x\" = \"explode\"\n").unwrap();
+    a.apply_config(crate::config::load(Some(&cfg)));
+    let (msg, err) = a.message.clone().unwrap();
+    assert!(err && msg.starts_with("Config:"), "{msg}");
 }
