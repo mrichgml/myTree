@@ -1,0 +1,386 @@
+//! The directory tree. Directories are loaded lazily, one level at a time,
+//! so a drive with millions of entries shows its first level instantly.
+//! Each loaded node also keeps its (sorted) files for the file list.
+
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use super::sort::SortSpec;
+use crate::vfs::{Entry, EntryKind, Vfs};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NodeId(usize);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadState {
+    NotLoaded,
+    Loaded,
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub struct Node {
+    pub entry: Entry,
+    pub parent: Option<NodeId>,
+    pub depth: usize,
+    /// Child directories, sorted. Empty until loaded.
+    pub children: Vec<NodeId>,
+    /// Non-directory entries (files, symlinks, others), sorted.
+    pub files: Vec<Entry>,
+    pub state: LoadState,
+    pub expanded: bool,
+}
+
+/// Totals for a logged subtree.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Stats {
+    pub dirs: usize,
+    pub files: usize,
+    pub bytes: u64,
+    pub errors: usize,
+}
+
+pub struct Tree {
+    vfs: Arc<dyn Vfs>,
+    nodes: Vec<Node>,
+    pub sort: SortSpec,
+    pub show_hidden: bool,
+}
+
+impl Tree {
+    /// Open a tree rooted at `path`, which must be a directory (or a link to one).
+    pub fn open(vfs: Arc<dyn Vfs>, path: &Path) -> io::Result<Self> {
+        let mut entry = vfs.stat(path)?;
+        match entry.kind {
+            EntryKind::Dir => {}
+            EntryKind::Symlink { to_dir: true } => entry.kind = EntryKind::Dir,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotADirectory,
+                    format!("{} is not a directory", path.display()),
+                ));
+            }
+        }
+        // Show the full path for the root rather than just its last component.
+        entry.name = path.display().to_string();
+        let root = Node {
+            entry,
+            parent: None,
+            depth: 0,
+            children: Vec::new(),
+            files: Vec::new(),
+            state: LoadState::NotLoaded,
+            expanded: false,
+        };
+        Ok(Self {
+            vfs,
+            nodes: vec![root],
+            sort: SortSpec::default(),
+            show_hidden: false,
+        })
+    }
+
+    pub fn root(&self) -> NodeId {
+        NodeId(0)
+    }
+
+    pub fn node(&self, id: NodeId) -> &Node {
+        &self.nodes[id.0]
+    }
+
+    /// Number of directory nodes created so far (loaded or not).
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// Read one directory level if not already loaded.
+    pub fn load(&mut self, id: NodeId) {
+        if self.nodes[id.0].state != LoadState::NotLoaded {
+            return;
+        }
+        let path = self.nodes[id.0].entry.path.clone();
+        let entries = match self.vfs.list(&path) {
+            Ok(v) => v,
+            Err(e) => {
+                self.nodes[id.0].state = LoadState::Failed(e.to_string());
+                return;
+            }
+        };
+        let (mut dirs, mut files): (Vec<Entry>, Vec<Entry>) =
+            entries.into_iter().partition(Entry::is_dir);
+        self.sort.sort(&mut dirs);
+        self.sort.sort(&mut files);
+
+        let depth = self.nodes[id.0].depth + 1;
+        let mut children = Vec::with_capacity(dirs.len());
+        for entry in dirs {
+            children.push(NodeId(self.nodes.len()));
+            self.nodes.push(Node {
+                entry,
+                parent: Some(id),
+                depth,
+                children: Vec::new(),
+                files: Vec::new(),
+                state: LoadState::NotLoaded,
+                expanded: false,
+            });
+        }
+        let node = &mut self.nodes[id.0];
+        node.children = children;
+        node.files = files;
+        node.state = LoadState::Loaded;
+    }
+
+    pub fn expand(&mut self, id: NodeId) {
+        self.load(id);
+        self.nodes[id.0].expanded = true;
+    }
+
+    pub fn collapse(&mut self, id: NodeId) {
+        self.nodes[id.0].expanded = false;
+    }
+
+    /// Whether a node may have children to show (unknown counts as yes).
+    pub fn has_children(&self, id: NodeId) -> bool {
+        let n = &self.nodes[id.0];
+        match n.state {
+            LoadState::NotLoaded => true,
+            _ => n.children.iter().any(|&c| self.is_shown(c)),
+        }
+    }
+
+    fn is_shown(&self, id: NodeId) -> bool {
+        self.show_hidden || !self.nodes[id.0].entry.hidden
+    }
+
+    /// Directories visible in the tree pane, in display order.
+    pub fn visible(&self) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut stack = vec![self.root()];
+        while let Some(id) = stack.pop() {
+            out.push(id);
+            let n = &self.nodes[id.0];
+            if n.expanded {
+                stack.extend(
+                    n.children
+                        .iter()
+                        .rev()
+                        .copied()
+                        .filter(|&c| self.is_shown(c)),
+                );
+            }
+        }
+        out
+    }
+
+    /// Files of a directory as the file list should show them.
+    pub fn files(&self, id: NodeId) -> impl Iterator<Item = &Entry> {
+        let show_hidden = self.show_hidden;
+        self.nodes[id.0]
+            .files
+            .iter()
+            .filter(move |e| show_hidden || !e.hidden)
+    }
+
+    /// Load and expand every directory under `id`. `keep_going` is called
+    /// after each directory with running totals of what this call has read
+    /// so far; return `false` to stop early (for cancellation from the UI).
+    /// Returns the totals for the whole loaded subtree.
+    pub fn log_branch(&mut self, id: NodeId, mut keep_going: impl FnMut(&Stats) -> bool) -> Stats {
+        // Running totals for progress are kept incrementally; recomputing
+        // `stats` after every directory would make logging quadratic.
+        let mut progress = Stats::default();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            let was_loaded = self.nodes[cur.0].state != LoadState::NotLoaded;
+            self.expand(cur);
+            let n = &self.nodes[cur.0];
+            if !was_loaded {
+                progress.dirs += n.children.len();
+                progress.files += n.files.len();
+                progress.bytes += n.files.iter().map(|f| f.size).sum::<u64>();
+                progress.errors += usize::from(matches!(n.state, LoadState::Failed(_)));
+            }
+            if !keep_going(&progress) {
+                break;
+            }
+            stack.extend(self.nodes[cur.0].children.iter().rev().copied());
+        }
+        self.stats(id)
+    }
+
+    /// Totals over the already-loaded part of a subtree. Hidden entries are
+    /// counted; directory-size questions should not depend on a view toggle.
+    pub fn stats(&self, id: NodeId) -> Stats {
+        let mut s = Stats::default();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            let n = &self.nodes[cur.0];
+            if cur != id {
+                s.dirs += 1;
+            }
+            if matches!(n.state, LoadState::Failed(_)) {
+                s.errors += 1;
+            }
+            s.files += n.files.len();
+            s.bytes += n.files.iter().map(|f| f.size).sum::<u64>();
+            stack.extend(n.children.iter().copied());
+        }
+        s
+    }
+
+    /// Every file under `id` that has been loaded, for branch view.
+    pub fn branch_files(&self, id: NodeId) -> Vec<&Entry> {
+        let mut out = Vec::new();
+        let mut stack = vec![id];
+        while let Some(cur) = stack.pop() {
+            out.extend(self.files(cur));
+            stack.extend(
+                self.nodes[cur.0]
+                    .children
+                    .iter()
+                    .rev()
+                    .copied()
+                    .filter(|&c| self.is_shown(c)),
+            );
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::vfs::LocalFs;
+    use std::fs;
+
+    /// root/
+    ///   a/ x.txt (3 bytes)  b/ deep.rs (2 bytes)
+    ///   .hidden/ secret
+    ///   c/
+    ///   top.md (1 byte)
+    pub fn fixture() -> tempfile::TempDir {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path();
+        fs::create_dir_all(p.join("a/b")).unwrap();
+        fs::create_dir(p.join("c")).unwrap();
+        fs::create_dir(p.join(".hidden")).unwrap();
+        fs::write(p.join("a/x.txt"), b"abc").unwrap();
+        fs::write(p.join("a/b/deep.rs"), b"fn").unwrap();
+        fs::write(p.join(".hidden/secret"), b"").unwrap();
+        fs::write(p.join("top.md"), b"#").unwrap();
+        t
+    }
+
+    pub fn open(t: &tempfile::TempDir) -> Tree {
+        let mut tree = Tree::open(Arc::new(LocalFs), t.path()).unwrap();
+        // Make hidden-ness independent of platform attributes.
+        tree.show_hidden = false;
+        tree
+    }
+
+    fn names(tree: &Tree, ids: &[NodeId]) -> Vec<String> {
+        ids.iter()
+            .skip(1)
+            .map(|&i| tree.node(i).entry.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn lazy_expand_and_visible_order() {
+        let t = fixture();
+        let mut tree = open(&t);
+        assert_eq!(tree.node_count(), 1);
+        tree.expand(tree.root());
+        let vis = tree.visible();
+        assert_eq!(names(&tree, &vis), ["a", "c"]);
+        let a = vis[1];
+        tree.expand(a);
+        let vis = tree.visible();
+        assert_eq!(tree.node(*vis.last().unwrap()).entry.name, "c");
+        assert_eq!(tree.node(vis[2]).entry.name, "b");
+        assert_eq!(tree.node(vis[2]).depth, 2);
+        assert_eq!(
+            tree.files(a).map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            ["x.txt"]
+        );
+
+        tree.collapse(a);
+        assert_eq!(tree.visible().len(), vis.len() - 1);
+    }
+
+    #[test]
+    fn show_hidden_reveals_dotdirs() {
+        let t = fixture();
+        let mut tree = open(&t);
+        tree.expand(tree.root());
+        tree.show_hidden = true;
+        assert!(names(&tree, &tree.visible()).contains(&".hidden".to_string()));
+    }
+
+    #[test]
+    fn log_branch_counts_everything() {
+        let t = fixture();
+        let mut tree = open(&t);
+        let s = tree.log_branch(tree.root(), |_| true);
+        assert_eq!(
+            s,
+            Stats {
+                dirs: 4,
+                files: 4,
+                bytes: 6,
+                errors: 0
+            }
+        );
+        let root_branch: Vec<_> = tree
+            .branch_files(tree.root())
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(root_branch, ["top.md", "x.txt", "deep.rs"]);
+    }
+
+    #[test]
+    fn log_branch_can_be_cancelled() {
+        let t = fixture();
+        let mut tree = open(&t);
+        let mut calls = 0;
+        tree.log_branch(tree.root(), |_| {
+            calls += 1;
+            false
+        });
+        assert_eq!(calls, 1);
+        let root = tree.node(tree.root());
+        assert_eq!(root.state, LoadState::Loaded);
+        assert!(
+            root.children
+                .iter()
+                .all(|&c| tree.node(c).state == LoadState::NotLoaded)
+        );
+    }
+
+    #[test]
+    fn opening_a_file_or_missing_path_fails() {
+        let t = fixture();
+        assert!(Tree::open(Arc::new(LocalFs), &t.path().join("top.md")).is_err());
+        assert!(Tree::open(Arc::new(LocalFs), &t.path().join("missing")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_dir_is_marked_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = fixture();
+        let locked = t.path().join("c");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Superusers ignore permissions; only assert when the lock took effect.
+        let locked_out = fs::read_dir(&locked).is_err();
+        let mut tree = open(&t);
+        let s = tree.log_branch(tree.root(), |_| true);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        if locked_out {
+            assert_eq!(s.errors, 1);
+        }
+    }
+}
