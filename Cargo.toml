@@ -1,0 +1,16 @@
+[package]
+name = "mytree"
+version = "0.1.0"
+edition = "2024"
+description = "Keyboard-driven cross-platform console file manager"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+ratatui = "0.30"
+unicode-width = "0.2.3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
