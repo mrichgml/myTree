@@ -8,7 +8,9 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+open = "5.4.5"
 ratatui = "0.30"
+trash = "5.4.2"
 unicode-width = "0.2.3"
 
 [profile.release]

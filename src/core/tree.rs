@@ -216,6 +216,20 @@ impl Tree {
             })
     }
 
+    /// The node for `path` if it is already in the tree, without loading
+    /// anything.
+    pub fn find_loaded(&self, path: &Path) -> Option<NodeId> {
+        let rel = path.strip_prefix(&self.nodes[0].entry.path).ok()?;
+        let mut id = self.root();
+        for comp in rel.components() {
+            let Component::Normal(name) = comp else {
+                continue;
+            };
+            id = self.find_child(id, &name.to_string_lossy())?;
+        }
+        Some(id)
+    }
+
     /// Load and expand the directories leading to `path` and return its node,
     /// or `None` if `path` is outside this tree or does not exist in it.
     pub fn locate(&mut self, path: &Path) -> Option<NodeId> {

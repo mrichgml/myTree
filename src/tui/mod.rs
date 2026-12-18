@@ -1,6 +1,7 @@
 //! The interactive screen: app state, input handling and rendering.
 
 pub mod format;
+mod ops;
 mod view;
 
 use std::io;
@@ -26,19 +27,34 @@ pub enum Control {
     Quit,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PromptKind {
     Filter,
     TagBySpec,
     GoToPath,
+    CopyTo(Vec<PathBuf>),
+    MoveTo(Vec<PathBuf>),
+    Rename(PathBuf),
+    MakeDir,
 }
 
 impl PromptKind {
-    pub fn label(self) -> &'static str {
+    pub fn label(&self) -> String {
+        let items = |v: &Vec<PathBuf>| match v.as_slice() {
+            [one] => one
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            many => format!("{} items", many.len()),
+        };
         match self {
-            PromptKind::Filter => "Filter",
-            PromptKind::TagBySpec => "Tag files matching",
-            PromptKind::GoToPath => "Go to",
+            PromptKind::Filter => "Filter".into(),
+            PromptKind::TagBySpec => "Tag files matching".into(),
+            PromptKind::GoToPath => "Go to".into(),
+            PromptKind::CopyTo(v) => format!("Copy {} to", items(v)),
+            PromptKind::MoveTo(v) => format!("Move {} to", items(v)),
+            PromptKind::Rename(_) => "Rename to".into(),
+            PromptKind::MakeDir => "New folder".into(),
         }
     }
 }
@@ -106,7 +122,15 @@ impl Prompt {
 pub enum Mode {
     Normal,
     Prompt(Prompt),
-    Help { scroll: usize },
+    Help {
+        scroll: usize,
+    },
+    /// A yes/no question, such as confirming a delete.
+    Confirm(ops::Confirm),
+    /// A running job found an existing destination and is waiting.
+    Conflict {
+        path: PathBuf,
+    },
 }
 
 pub struct App {
@@ -120,6 +144,8 @@ pub struct App {
     /// Width of the tree pane as a percentage of the screen.
     pub split: u16,
     vfs: Arc<dyn Vfs>,
+    /// The background job in progress, if any.
+    pub job: Option<ops::RunningJob>,
     // Layout from the last frame, kept for scrolling and mouse hit-testing.
     pub(crate) tree_offset: usize,
     pub(crate) file_offset: usize,
@@ -139,6 +165,7 @@ impl App {
             filter_text: String::new(),
             split: 40,
             vfs,
+            job: None,
             tree_offset: 0,
             file_offset: 0,
             tree_area: Rect::default(),
@@ -192,9 +219,21 @@ impl App {
                 }
                 Control::Continue
             }
+            Mode::Confirm(_) => {
+                self.confirm_key(key);
+                Control::Continue
+            }
+            Mode::Conflict { .. } => {
+                self.conflict_key(key);
+                Control::Continue
+            }
             Mode::Normal => {
                 self.message = None;
                 if key.code == KeyCode::Esc {
+                    if self.job.is_some() {
+                        self.cancel_job();
+                        return Control::Continue;
+                    }
                     self.escape();
                     return Control::Continue;
                 }
@@ -222,6 +261,21 @@ impl App {
             }
             Command::SplitNarrower => self.split = self.split.saturating_sub(5).max(15),
             Command::SplitWider => self.split = (self.split + 5).min(85),
+            Command::Copy
+            | Command::Move
+            | Command::Rename
+            | Command::Delete
+            | Command::MakeDir
+            | Command::CopyTagged
+            | Command::MoveTagged
+            | Command::DeleteTagged
+            | Command::Open => self.start_op(cmd),
+            Command::Quit if self.job.is_some() => {
+                self.message = Some((
+                    "A job is still running. Press Esc to cancel it first.".into(),
+                    true,
+                ));
+            }
             other => match self.nav.apply(other) {
                 Outcome::Quit => return Control::Quit,
                 Outcome::Handled => self.after_nav(other),
@@ -291,6 +345,7 @@ impl App {
                     self.message = Some((format!("Can't open {}: {e}", path.display()), true));
                 }
             }
+            other => self.submit_op(other, text),
         }
     }
 
