@@ -38,7 +38,8 @@ commands! {
     ToggleExpand => "toggle-expand", "Expand or collapse directory";
     LogBranch => "log-branch", "Read every directory under the cursor";
     ToggleHidden => "toggle-hidden", "Show or hide hidden files";
-    SwitchPane => "switch-pane", "Switch between tree and file list";
+    SwitchPane => "switch-pane", "Switch to the other pane or panel";
+    TogglePanels => "toggle-panels", "Switch between two panels and the tree view";
     SplitNarrower => "split-narrower", "Make the tree pane narrower";
     SplitWider => "split-wider", "Make the tree pane wider";
     ToggleTag => "toggle-tag", "Tag or untag the current file";

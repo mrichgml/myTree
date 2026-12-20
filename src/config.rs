@@ -31,6 +31,8 @@ pub struct General {
     pub split: u16,
     pub sort: String,
     pub theme: String,
+    /// "panels" (two side-by-side file panels) or "tree" (tree and file list).
+    pub layout: String,
 }
 
 impl Default for General {
@@ -40,6 +42,7 @@ impl Default for General {
             split: 40,
             sort: "name".into(),
             theme: "dark".into(),
+            layout: "panels".into(),
         }
     }
 }
@@ -50,6 +53,8 @@ pub struct Loaded {
     pub keymap: Keymap,
     pub theme: Theme,
     pub sort: SortKey,
+    /// Start with two panels (true) or the tree view (false).
+    pub panels: bool,
     pub warnings: Vec<String>,
 }
 
@@ -129,11 +134,20 @@ fn apply(config: Config, mut warnings: Vec<String>) -> Loaded {
             SortKey::Name
         }
     };
+    let panels = match config.general.layout.as_str() {
+        "panels" => true,
+        "tree" => false,
+        other => {
+            warnings.push(format!("unknown layout {other:?}; using panels"));
+            true
+        }
+    };
     Loaded {
         config,
         keymap,
         theme,
         sort,
+        panels,
         warnings,
     }
 }
@@ -146,6 +160,7 @@ show_hidden = false   # show dotfiles and hidden files
 split = 40            # tree pane width in percent (15-85)
 sort = "name"         # name | extension | size | date
 theme = "dark"        # dark | light
+layout = "panels"     # panels (two side by side) | tree
 
 [keys]
 # Remap keys: "key" = "command". Run `mytree --keys` for command names.
@@ -249,6 +264,24 @@ mod tests {
             load(Some(&t.path().join("missing.toml")))
                 .warnings
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn layout_tree_and_unknown() {
+        let tree = apply(parse("[general]\nlayout = \"tree\"\n").unwrap(), Vec::new());
+        assert!(!tree.panels);
+        assert!(tree.warnings.is_empty(), "{:?}", tree.warnings);
+
+        let unknown = apply(parse("[general]\nlayout = \"grid\"\n").unwrap(), Vec::new());
+        assert!(unknown.panels);
+        assert!(
+            unknown
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown layout") && w.contains("grid")),
+            "{:?}",
+            unknown.warnings
         );
     }
 

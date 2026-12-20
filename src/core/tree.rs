@@ -86,6 +86,11 @@ impl Tree {
         NodeId(0)
     }
 
+    /// The filesystem this tree reads from, for re-rooting.
+    pub fn vfs(&self) -> Arc<dyn Vfs> {
+        self.vfs.clone()
+    }
+
     pub fn node(&self, id: NodeId) -> &Node {
         &self.nodes[id.0]
     }

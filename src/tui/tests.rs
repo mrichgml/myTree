@@ -26,7 +26,32 @@ fn fixture() -> tempfile::TempDir {
 }
 
 fn app(t: &tempfile::TempDir) -> App {
+    let mut a = App::new(Arc::new(LocalFs), t.path()).unwrap();
+    // Existing screen tests cover the tree + file list view.
+    tree_layout(&mut a);
+    a
+}
+
+fn tree_layout(a: &mut App) {
+    a.dual = false;
+    a.nav.set_panel(false);
+    a.other.set_panel(false);
+}
+
+fn panel_app(t: &tempfile::TempDir) -> App {
     App::new(Arc::new(LocalFs), t.path()).unwrap()
+}
+
+fn row_named(a: &App, name: &str) -> usize {
+    a.nav
+        .files()
+        .iter()
+        .position(|e| e.name == name)
+        .unwrap_or_else(|| panic!("{name} not in the list"))
+}
+
+fn select_named(a: &mut App, name: &str) {
+    a.nav.select_file_row(row_named(a, name));
 }
 
 fn key(app: &mut App, code: KeyCode) -> Control {
@@ -239,7 +264,7 @@ fn scrolling_keeps_cursor_visible_in_large_dirs() {
     for i in 0..500 {
         fs::write(t.path().join(format!("f{i:04}.txt")), b"").unwrap();
     }
-    let mut a = App::new(Arc::new(LocalFs), t.path()).unwrap();
+    let mut a = app(&t);
     key(&mut a, KeyCode::Tab);
     render(&mut a, 80, 24);
     key(&mut a, KeyCode::End);
@@ -514,4 +539,132 @@ fn config_applies_theme_keys_and_settings() {
     a.apply_config(crate::config::load(Some(&cfg)));
     let (msg, err) = a.message.clone().unwrap();
     assert!(err && msg.starts_with("Config:"), "{msg}");
+}
+
+#[test]
+fn panels_render_both_folders() {
+    let t = fixture();
+    let mut a = panel_app(&t);
+    assert!(a.dual);
+    let s = text(&render(&mut a, 120, 20));
+    assert!(s.contains("Tab panel"), "{s}");
+    assert!(s.contains("alpha") && s.contains("beta"), "{s}");
+    assert!(s.contains("notes.txt") && s.contains("readme.md"), "{s}");
+    assert!(s.contains(".."), "{s}");
+    assert!(s.contains("dir"), "{s}");
+    // Both panels show the start folder path in their titles.
+    let path = a.nav.current_dir().display().to_string();
+    let tail = path.rsplit(['/', '\\']).next().unwrap_or(&path).to_string();
+    assert!(s.matches(&tail).count() >= 2, "{s}");
+}
+
+#[test]
+fn enter_into_alpha_and_backspace_returns() {
+    let t = fixture();
+    let mut a = panel_app(&t);
+    select_named(&mut a, "alpha");
+    key(&mut a, KeyCode::Enter);
+    assert_eq!(
+        a.nav.current_dir().file_name().unwrap().to_string_lossy(),
+        "alpha"
+    );
+    let s = text(&render(&mut a, 120, 20));
+    assert!(s.contains("日本語.txt"), "{s}");
+    key(&mut a, KeyCode::Backspace);
+    assert_eq!(
+        a.nav.current_dir(),
+        crate::core::tree::normalize(&std::path::absolute(t.path()).unwrap())
+    );
+    assert_eq!(a.nav.current_file().unwrap().name, "alpha");
+}
+
+#[test]
+fn tab_switches_the_active_panel() {
+    let t = fixture();
+    let mut a = panel_app(&t);
+    assert!(a.left_active);
+    select_named(&mut a, "beta");
+    key(&mut a, KeyCode::Tab);
+    assert!(!a.left_active);
+    // The newly active panel still sits at the start folder, cursor at the top.
+    assert_eq!(a.nav.file_cursor(), 0);
+    select_named(&mut a, "alpha");
+    key(&mut a, KeyCode::Tab);
+    assert!(a.left_active);
+    assert_eq!(a.nav.current_file().unwrap().name, "beta");
+}
+
+#[test]
+fn copy_prefills_the_other_panel_and_lands_there() {
+    let t = fixture();
+    let mut a = panel_app(&t);
+    key(&mut a, KeyCode::Tab);
+    select_named(&mut a, "alpha");
+    key(&mut a, KeyCode::Enter);
+    key(&mut a, KeyCode::Tab);
+    select_named(&mut a, "notes.txt");
+    key(&mut a, KeyCode::Char('c'));
+    let Mode::Prompt(p) = &a.mode else { panic!() };
+    let dest = t.path().join("alpha");
+    assert!(
+        p.input.contains("alpha")
+            && (p.input == dest.display().to_string()
+                || std::path::Path::new(&p.input).ends_with("alpha")),
+        "{}",
+        p.input
+    );
+    key(&mut a, KeyCode::Enter);
+    settle(&mut a);
+    assert!(t.path().join("alpha/notes.txt").exists());
+    let names: Vec<_> = a.other.files().iter().map(|e| e.name.clone()).collect();
+    assert!(names.contains(&"notes.txt".to_string()), "{names:?}");
+}
+
+#[test]
+fn parent_row_cannot_be_tagged_or_copied() {
+    let t = fixture();
+    let mut a = panel_app(&t);
+    assert_eq!(a.nav.current_file().unwrap().name, "..");
+    key(&mut a, KeyCode::Char(' '));
+    assert!(a.nav.tags.is_empty());
+    key(&mut a, KeyCode::Char('c'));
+    let (msg, err) = a.message.clone().unwrap();
+    assert!(err && msg.contains("Select a file or folder"), "{msg}");
+    assert!(matches!(a.mode, Mode::Normal));
+}
+
+#[test]
+fn f9_switches_to_tree_view_and_back() {
+    let t = fixture();
+    let mut a = panel_app(&t);
+    key(&mut a, KeyCode::F(9));
+    assert!(!a.dual);
+    assert!(!a.nav.panel);
+    assert_eq!(a.message.as_ref().unwrap().0, "Tree view");
+    let s = text(&render(&mut a, 100, 20));
+    assert!(s.contains("├─+ alpha") || s.contains("Files (2)"), "{s}");
+    // Any further key clears the status message so the hints return.
+    key(&mut a, KeyCode::Down);
+    let s = text(&render(&mut a, 100, 20));
+    assert!(s.contains("F9 panels"), "{s}");
+    key(&mut a, KeyCode::F(9));
+    assert!(a.dual);
+    assert!(a.nav.panel);
+    assert_eq!(a.message.as_ref().unwrap().0, "Two panels");
+    let s = text(&render(&mut a, 120, 20));
+    assert!(s.contains("Two panels") || s.contains("alpha"), "{s}");
+}
+
+#[test]
+fn backspace_at_tree_root_reroots_to_parent() {
+    let t = fixture();
+    // Start inside a visible folder: the OS temp dir itself is named `.tmp…`
+    // and would be hidden after re-rooting with hidden files off.
+    let start = t.path().join("beta");
+    let mut a = App::new(Arc::new(LocalFs), &start).unwrap();
+    let parent = crate::core::tree::normalize(&std::path::absolute(t.path()).unwrap());
+    key(&mut a, KeyCode::Backspace);
+    assert_eq!(a.nav.current_dir(), parent.as_path());
+    assert_eq!(a.nav.root_path(), parent);
+    assert_eq!(a.nav.current_file().unwrap().name, "beta");
 }

@@ -7,6 +7,7 @@ pub mod preview;
 mod view;
 
 use std::io;
+use std::mem;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -151,6 +152,14 @@ pub struct App {
     /// The background job in progress, if any.
     pub job: Option<ops::RunningJob>,
     pub theme: crate::theme::Theme,
+    /// Two side-by-side file panels. `nav` is always the active one.
+    pub dual: bool,
+    /// The inactive panel. Swapped with `nav` by [`App::swap_panels`].
+    pub other: Navigator,
+    /// True when the left panel is the active one.
+    pub left_active: bool,
+    other_filter: String,
+    other_offset: usize,
     /// Rows available to overlays (preview), from the last frame.
     pub(crate) body_height: usize,
     // Layout from the last frame, kept for scrolling and mouse hit-testing.
@@ -164,8 +173,13 @@ impl App {
     pub fn new(vfs: Arc<dyn Vfs>, start: &Path) -> io::Result<Self> {
         let start = crate::core::tree::normalize(&std::path::absolute(start)?);
         let tree = Tree::open(vfs.clone(), &start)?;
+        let other_tree = Tree::open(vfs.clone(), &start)?;
+        let mut nav = Navigator::new(tree);
+        let mut other = Navigator::new(other_tree);
+        nav.set_panel(true);
+        other.set_panel(true);
         Ok(Self {
-            nav: Navigator::new(tree),
+            nav,
             keymap: Keymap::default(),
             mode: Mode::Normal,
             message: None,
@@ -174,12 +188,25 @@ impl App {
             vfs,
             job: None,
             theme: crate::theme::Theme::default(),
+            dual: true,
+            other,
+            left_active: true,
+            other_filter: String::new(),
+            other_offset: 0,
             body_height: 20,
             tree_offset: 0,
             file_offset: 0,
             tree_area: Rect::default(),
             file_area: Rect::default(),
         })
+    }
+
+    /// Make the other panel active. The rest of the app always talks to `nav`.
+    pub fn swap_panels(&mut self) {
+        mem::swap(&mut self.nav, &mut self.other);
+        mem::swap(&mut self.filter_text, &mut self.other_filter);
+        mem::swap(&mut self.file_offset, &mut self.other_offset);
+        self.left_active = !self.left_active;
     }
 
     pub fn handle_event(&mut self, ev: &Event) -> Control {
@@ -284,6 +311,9 @@ impl App {
             Command::Help => self.mode = Mode::Help { scroll: 0 },
             Command::FuzzyFind => self.mode = Mode::Find(find::Find::new(&self.nav.tree)),
             Command::Preview => match (self.nav.focus, self.nav.current_file()) {
+                (Focus::Files, Some(e)) if e.is_dir() => {
+                    self.message = Some(("Select a file to view it".into(), false));
+                }
                 (Focus::Files, Some(e)) => {
                     self.mode = Mode::Preview(preview::Preview::load(&e.path))
                 }
@@ -292,6 +322,16 @@ impl App {
                         Some(("Select a file in the file list to preview it".into(), false))
                 }
             },
+            Command::SwitchPane if self.dual => self.swap_panels(),
+            Command::TogglePanels => {
+                self.dual = !self.dual;
+                self.nav.set_panel(self.dual);
+                self.other.set_panel(self.dual);
+                self.message = Some((
+                    if self.dual { "Two panels" } else { "Tree view" }.into(),
+                    false,
+                ));
+            }
             Command::Filter => {
                 self.mode = Mode::Prompt(Prompt::new(PromptKind::Filter, &self.filter_text))
             }
@@ -322,6 +362,7 @@ impl App {
             other => match self.nav.apply(other) {
                 Outcome::Quit => return Control::Quit,
                 Outcome::Handled => self.after_nav(other),
+                Outcome::Unhandled(Command::Open) => self.start_op(Command::Open),
                 // e.g. expand/collapse while the file list has focus.
                 Outcome::Unhandled(_) => {}
             },
@@ -335,13 +376,18 @@ impl App {
         self.keymap = loaded.keymap;
         self.theme = loaded.theme;
         self.split = g.split.clamp(15, 85);
-        self.nav.tree.show_hidden = g.show_hidden;
-        self.nav.tree.sort.key = loaded.sort;
-        self.nav.tree.sort.descending = matches!(
-            loaded.sort,
-            crate::core::sort::SortKey::Size | crate::core::sort::SortKey::Modified
-        );
-        self.nav.tree.resort();
+        for nav in [&mut self.nav, &mut self.other] {
+            nav.tree.show_hidden = g.show_hidden;
+            nav.tree.sort.key = loaded.sort;
+            nav.tree.sort.descending = matches!(
+                loaded.sort,
+                crate::core::sort::SortKey::Size | crate::core::sort::SortKey::Modified
+            );
+            nav.tree.resort();
+        }
+        self.dual = loaded.panels;
+        self.nav.set_panel(self.dual);
+        self.other.set_panel(self.dual);
         if !loaded.warnings.is_empty() {
             let more = loaded.warnings.len() - 1;
             let extra = if more > 0 {
@@ -393,7 +439,9 @@ impl App {
     fn jump_to(&mut self, path: &Path, is_dir: bool) {
         if is_dir {
             self.nav.select_path(path);
-            self.nav.focus = Focus::Tree;
+            if !self.dual {
+                self.nav.focus = Focus::Tree;
+            }
             return;
         }
         let Some(parent) = path.parent() else { return };
@@ -472,6 +520,10 @@ impl App {
         if self.mode != Mode::Normal {
             return;
         }
+        if self.dual {
+            self.handle_mouse_dual(kind, at);
+            return;
+        }
         let in_tree = self.tree_area.contains(at);
         let in_files = self.file_area.contains(at);
         match kind {
@@ -496,6 +548,49 @@ impl App {
                     self.nav.select_file_row(
                         self.file_offset + usize::from(at.y - self.file_area.y - 1),
                     );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// In dual mode the left panel is `tree_area` and the right is `file_area`.
+    /// Acting on the inactive panel swaps first so `nav` stays the active one.
+    fn handle_mouse_dual(&mut self, kind: MouseEventKind, at: Position) {
+        let in_left = self.tree_area.contains(at);
+        let in_right = self.file_area.contains(at);
+        if !in_left && !in_right {
+            return;
+        }
+        let on_left = in_left;
+        let inactive = on_left != self.left_active;
+        match kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if inactive {
+                    self.swap_panels();
+                }
+                self.nav.focus = Focus::Files;
+                let cmd = if kind == MouseEventKind::ScrollUp {
+                    Command::CursorUp
+                } else {
+                    Command::CursorDown
+                };
+                for _ in 0..3 {
+                    self.nav.apply(cmd);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                let area = if on_left {
+                    self.tree_area
+                } else {
+                    self.file_area
+                };
+                if at.y > area.y {
+                    if inactive {
+                        self.swap_panels();
+                    }
+                    self.nav
+                        .select_file_row(self.file_offset + usize::from(at.y - area.y - 1));
                 }
             }
             _ => {}
