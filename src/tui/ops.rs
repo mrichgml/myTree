@@ -79,11 +79,15 @@ impl App {
             };
         }
         match self.nav.focus {
-            Focus::Files => self
-                .nav
-                .current_file()
-                .map(|e| vec![e.path.clone()])
-                .ok_or_else(|| "No file selected".to_string()),
+            Focus::Files => {
+                let Some(e) = self.nav.current_file() else {
+                    return Err("No file selected".into());
+                };
+                if e.name == ".." {
+                    return Err("Select a file or folder".into());
+                }
+                Ok(vec![e.path.clone()])
+            }
             Focus::Tree => Ok(vec![self.nav.current_dir().to_path_buf()]),
         }
     }
@@ -111,16 +115,20 @@ impl App {
         };
         let root = self.nav.root_path();
         let touches_root = targets.contains(&root);
-        let here = self.nav.current_dir().display().to_string();
+        let dest = if self.dual {
+            self.other.current_dir().display().to_string()
+        } else {
+            self.nav.current_dir().display().to_string()
+        };
         match cmd {
             Copy | CopyTagged => {
-                self.mode = Mode::Prompt(Prompt::new(PromptKind::CopyTo(targets), &here))
+                self.mode = Mode::Prompt(Prompt::new(PromptKind::CopyTo(targets), &dest))
             }
             Move | MoveTagged | Delete | DeleteTagged | Rename if touches_root => {
                 self.fail("That's the top folder of the tree. Go to its parent (g) to change it.")
             }
             Move | MoveTagged => {
-                self.mode = Mode::Prompt(Prompt::new(PromptKind::MoveTo(targets), &here))
+                self.mode = Mode::Prompt(Prompt::new(PromptKind::MoveTo(targets), &dest))
             }
             Delete | DeleteTagged => {
                 let question = format!("Move {} to the {TRASH_NAME}?", describe(&targets));
@@ -166,6 +174,7 @@ impl App {
                         self.nav.tags.tag(&new);
                     }
                     self.nav.refresh_paths([path.as_path(), new.as_path()]);
+                    self.other.refresh_paths([path.as_path(), new.as_path()]);
                     if self.nav.focus == Focus::Tree {
                         self.nav.select_path(&new);
                     } else {
@@ -180,7 +189,12 @@ impl App {
                 match ops::make_dir(&parent, text) {
                     Ok(new) => {
                         self.nav.refresh_paths([parent.as_path()]);
-                        self.nav.select_path(&new);
+                        self.other.refresh_paths([parent.as_path()]);
+                        if self.nav.panel {
+                            self.nav.select_file(&new);
+                        } else {
+                            self.nav.select_path(&new);
+                        }
                         self.message = Some((format!("Created {}", new.display()), false));
                     }
                     Err(e) => self.fail(format!("Can't create folder: {e}")),
@@ -305,12 +319,15 @@ impl App {
         }
         for p in &s.completed {
             self.nav.tags.untag(p);
+            self.other.tags.untag(p);
         }
-        let mut touched: Vec<&Path> = spec.sources.iter().map(PathBuf::as_path).collect();
+        let mut touched: Vec<PathBuf> = spec.sources.clone();
         if let Some(d) = &spec.dest {
-            touched.push(d);
+            touched.push(d.clone());
         }
-        self.nav.refresh_paths(touched);
+        self.nav.refresh_paths(touched.iter().map(PathBuf::as_path));
+        self.other
+            .refresh_paths(touched.iter().map(PathBuf::as_path));
 
         let done = match spec.kind {
             JobKind::Copy => "Copied",

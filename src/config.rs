@@ -268,6 +268,24 @@ mod tests {
     }
 
     #[test]
+    fn layout_tree_and_unknown() {
+        let tree = apply(parse("[general]\nlayout = \"tree\"\n").unwrap(), Vec::new());
+        assert!(!tree.panels);
+        assert!(tree.warnings.is_empty(), "{:?}", tree.warnings);
+
+        let unknown = apply(parse("[general]\nlayout = \"grid\"\n").unwrap(), Vec::new());
+        assert!(unknown.panels);
+        assert!(
+            unknown
+                .warnings
+                .iter()
+                .any(|w| w.contains("unknown layout") && w.contains("grid")),
+            "{:?}",
+            unknown.warnings
+        );
+    }
+
+    #[test]
     fn init_writes_once() {
         let t = tempfile::tempdir().unwrap();
         let p = t.path().join("sub").join("config.toml");

@@ -26,23 +26,88 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     ])
     .areas(frame.area());
 
-    let [tree_area, file_area] =
-        Layout::horizontal([Constraint::Percentage(app.split), Constraint::Min(0)]).areas(body);
-    app.tree_area = tree_area;
-    app.file_area = file_area;
     app.body_height = usize::from(body.height);
 
-    // Paging moves by one screenful of the focused pane.
-    let pane = if app.nav.focus == Focus::Tree {
-        tree_area
-    } else {
-        file_area
-    };
-    app.nav.page = usize::from(pane.height.saturating_sub(3)).max(1);
+    if app.dual {
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .areas(body);
+        // Mouse hit-testing treats the left panel as tree_area and the right
+        // as file_area, matching the field names used by the tree view.
+        app.tree_area = left;
+        app.file_area = right;
+        let active = if app.left_active { left } else { right };
+        app.nav.page = usize::from(active.height.saturating_sub(3)).max(1);
 
-    draw_title(frame, title, app);
-    draw_tree(frame, tree_area, app);
-    draw_files(frame, file_area, app);
+        draw_title(frame, title, app);
+        let th = app.theme;
+        if app.left_active {
+            draw_files(
+                frame,
+                left,
+                &app.nav,
+                &app.filter_text,
+                &mut app.file_offset,
+                true,
+                th,
+            );
+            draw_files(
+                frame,
+                right,
+                &app.other,
+                &app.other_filter,
+                &mut app.other_offset,
+                false,
+                th,
+            );
+        } else {
+            draw_files(
+                frame,
+                left,
+                &app.other,
+                &app.other_filter,
+                &mut app.other_offset,
+                false,
+                th,
+            );
+            draw_files(
+                frame,
+                right,
+                &app.nav,
+                &app.filter_text,
+                &mut app.file_offset,
+                true,
+                th,
+            );
+        }
+    } else {
+        let [tree_area, file_area] =
+            Layout::horizontal([Constraint::Percentage(app.split), Constraint::Min(0)]).areas(body);
+        app.tree_area = tree_area;
+        app.file_area = file_area;
+
+        // Paging moves by one screenful of the focused pane.
+        let pane = if app.nav.focus == Focus::Tree {
+            tree_area
+        } else {
+            file_area
+        };
+        app.nav.page = usize::from(pane.height.saturating_sub(3)).max(1);
+
+        draw_title(frame, title, app);
+        draw_tree(frame, tree_area, app);
+        let focused = app.nav.focus == Focus::Files;
+        let th = app.theme;
+        draw_files(
+            frame,
+            file_area,
+            &app.nav,
+            &app.filter_text,
+            &mut app.file_offset,
+            focused,
+            th,
+        );
+    }
     draw_info(frame, info, app);
     draw_status(frame, status, app);
     match &app.mode {
@@ -406,32 +471,44 @@ fn tree_prefix(tree: &Tree, id: NodeId) -> String {
     parts.concat()
 }
 
-fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
-    let th = app.theme;
-    let focused = app.nav.focus == Focus::Files;
-    let files = app.nav.files();
-    let mut title = format!(" Files ({}) ", files.len());
-    if app.nav.branch_view {
+fn draw_files(
+    frame: &mut Frame,
+    area: Rect,
+    nav: &Navigator,
+    filter_text: &str,
+    offset: &mut usize,
+    focused: bool,
+    th: Theme,
+) {
+    let files = nav.files();
+    let mut title = if nav.panel {
+        let path = nav.current_dir().display().to_string();
+        let count = format!(" ({}) ", files.len());
+        let path_w = usize::from(area.width).saturating_sub(count.len() + 3);
+        format!(" {}{count}", truncate_left(&path, path_w))
+    } else {
+        format!(" Files ({}) ", files.len())
+    };
+    if nav.branch_view {
         title.push_str("· branch ");
     }
-    if !app.filter_text.is_empty() {
-        title.push_str(&format!("· {} ", app.filter_text));
+    if !filter_text.is_empty() {
+        title.push_str(&format!("· {filter_text} "));
     }
     let block = pane_block(title, focused, th);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let node = app.nav.tree.node(app.nav.cursor());
+    let node = nav.tree.node(nav.cursor());
     if files.is_empty() {
         let (msg, style) = match &node.state {
             LoadState::Failed(e) => (
                 format!("Can't read this directory: {e}"),
                 Style::new().fg(th.error),
             ),
-            _ if !app.filter_text.is_empty() => (
-                format!("No files match {}", app.filter_text),
-                Style::new().dim(),
-            ),
+            _ if !filter_text.is_empty() => {
+                (format!("No files match {filter_text}"), Style::new().dim())
+            }
             _ => ("No files".to_string(), Style::new().dim()),
         };
         frame.render_widget(Paragraph::new(Line::styled(msg, style)), inner);
@@ -439,9 +516,8 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let height = usize::from(inner.height);
-    let cursor = app.nav.file_cursor();
-    app.file_offset =
-        scroll(app.file_offset, cursor, height).min(files.len().saturating_sub(height.max(1)));
+    let cursor = nav.file_cursor();
+    *offset = scroll(*offset, cursor, height).min(files.len().saturating_sub(height.max(1)));
 
     let width = usize::from(inner.width);
     let show_date = width >= 48;
@@ -452,11 +528,11 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
     let lines: Vec<Line> = files
         .iter()
         .enumerate()
-        .skip(app.file_offset)
+        .skip(*offset)
         .take(height)
         .map(|(i, e)| {
-            let tagged = app.nav.tags.is_tagged(&e.path);
-            let label = if app.nav.branch_view {
+            let tagged = nav.tags.is_tagged(&e.path);
+            let label = if nav.branch_view {
                 e.path
                     .strip_prefix(base)
                     .unwrap_or(&e.path)
@@ -466,6 +542,9 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
                 e.name.clone()
             };
             let mut style = entry_style(e, th);
+            if e.is_dir() {
+                style = style.bold();
+            }
             if tagged {
                 style = style.fg(th.tagged).bold();
             }
@@ -473,6 +552,8 @@ fn draw_files(frame: &mut Frame, area: Rect, app: &mut App) {
                 style = cursor_style(focused, th);
             }
             let size = match e.kind {
+                _ if e.name == ".." => "...".into(),
+                EntryKind::Dir => "dir".into(),
                 EntryKind::File => human_size(e.size),
                 EntryKind::Symlink { .. } => "link".into(),
                 _ => String::new(),
@@ -591,17 +672,32 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         frame.render_widget(Line::styled(format!(" {msg}"), style), area);
         return;
     }
-    let hints: &[(&str, &str)] = &[
-        ("Tab", "pane"),
-        ("Space", "tag"),
-        ("f", "filter"),
-        ("b", "branch"),
-        ("g", "go to"),
-        ("s", "sort"),
-        ("*", "log all"),
-        ("?", "help"),
-        ("q", "quit"),
-    ];
+    let hints: &[(&str, &str)] = if app.dual {
+        &[
+            ("Tab", "panel"),
+            ("Enter", "open"),
+            ("Bksp", "up"),
+            ("Space", "tag"),
+            ("c", "copy"),
+            ("m", "move"),
+            ("F9", "tree"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
+    } else {
+        &[
+            ("Tab", "pane"),
+            ("Space", "tag"),
+            ("f", "filter"),
+            ("b", "branch"),
+            ("g", "go to"),
+            ("s", "sort"),
+            ("*", "log all"),
+            ("F9", "panels"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
+    };
     let mut spans = vec![Span::raw(" ")];
     for (k, d) in hints {
         spans.push(Span::styled(*k, Style::new().fg(th.accent).bold()));

@@ -10,7 +10,7 @@ use super::sort::SortKey;
 use super::tags::TagSet;
 use super::tree::{NodeId, Tree};
 use crate::command::Command;
-use crate::vfs::{Entry, Vfs};
+use crate::vfs::{Entry, EntryKind, Vfs};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -35,8 +35,12 @@ pub struct Navigator {
     pub page: usize,
     /// Show every file under the current directory in one flat list.
     pub branch_view: bool,
+    /// Two-panel layout: the file list also shows `..` and child folders.
+    pub panel: bool,
     cursor: NodeId,
     file_cursor: usize,
+    /// Parent folder shown as `..` in panel mode, if this directory has one.
+    up: Option<Entry>,
 }
 
 impl Navigator {
@@ -50,8 +54,10 @@ impl Navigator {
             focus: Focus::Tree,
             page: 20,
             branch_view: false,
+            panel: false,
             cursor: root,
             file_cursor: 0,
+            up: None,
         }
     }
 
@@ -68,7 +74,8 @@ impl Navigator {
     }
 
     /// Files of the current directory (or the whole branch, in branch view)
-    /// after the filter.
+    /// after the filter. In panel mode the list is `..`, then child folders
+    /// (unfiltered), then the filtered files.
     pub fn files(&self) -> Vec<&Entry> {
         let keep = |e: &&Entry| self.filter.matches(&e.name);
         if self.branch_view {
@@ -77,6 +84,16 @@ impl Navigator {
                 .into_iter()
                 .filter(keep)
                 .collect()
+        } else if self.panel {
+            let mut out = Vec::new();
+            if let Some(up) = &self.up {
+                out.push(up);
+            }
+            for id in self.visible_children(self.cursor) {
+                out.push(&self.tree.node(id).entry);
+            }
+            out.extend(self.tree.files(self.cursor).filter(keep));
+            out
         } else {
             self.tree.files(self.cursor).filter(keep).collect()
         }
@@ -88,6 +105,27 @@ impl Navigator {
 
     pub fn apply(&mut self, cmd: Command) -> Outcome {
         use Command::*;
+        // Panel mode remaps a few keys before the tree-oriented match below.
+        if self.panel {
+            match cmd {
+                SwitchPane => return Outcome::Unhandled(SwitchPane),
+                Expand | ToggleExpand => return self.panel_open(cmd),
+                Collapse => return self.panel_up(),
+                LogBranch => {
+                    self.tree.log_branch(self.cursor, |_| true);
+                    return Outcome::Handled;
+                }
+                ToggleTag => {
+                    self.panel_toggle_tag();
+                    return Outcome::Handled;
+                }
+                TagAll | UntagAll | InvertTags => {
+                    self.panel_tag_command(cmd);
+                    return Outcome::Handled;
+                }
+                _ => {}
+            }
+        }
         match cmd {
             Quit => return Outcome::Quit,
             SwitchPane => {
@@ -263,9 +301,18 @@ impl Navigator {
     }
 
     /// Tag files in the current directory matching a filespec.
+    /// Directories and `..` are never tagged this way.
     pub fn tag_by_spec(&mut self, spec: &str) -> usize {
-        let files: Vec<Entry> = self.files().into_iter().cloned().collect();
+        let files = self.plain_files();
         self.tags.tag_matching(&files, &Filespec::parse(spec))
+    }
+
+    /// Switch between the tree view and the two-panel listing.
+    pub fn set_panel(&mut self, on: bool) {
+        self.panel = on;
+        self.focus = if on { Focus::Files } else { Focus::Tree };
+        self.file_cursor = 0;
+        self.refresh_up();
     }
 
     /// Jump to a directory. Inside the current tree it expands the way
@@ -274,19 +321,27 @@ impl Navigator {
         let path = super::tree::normalize(&std::path::absolute(path)?);
         if let Some(id) = self.tree.locate(&path) {
             self.select_dir(id);
-            self.focus = Focus::Tree;
+            self.focus = if self.panel {
+                Focus::Files
+            } else {
+                Focus::Tree
+            };
             return Ok(());
         }
         let mut tree = Tree::open(vfs, &path)?;
         tree.sort = self.tree.sort;
         tree.show_hidden = self.tree.show_hidden;
         let tags = std::mem::take(&mut self.tags);
+        let panel = self.panel;
         *self = Navigator {
             tags,
             filter: self.filter.clone(),
             page: self.page,
+            panel,
+            focus: if panel { Focus::Files } else { Focus::Tree },
             ..Navigator::new(tree)
         };
+        self.refresh_up();
         Ok(())
     }
 
@@ -340,6 +395,110 @@ impl Navigator {
         }
         // Load the level so the file list has something to show.
         self.tree.load(id);
+        self.refresh_up();
+    }
+
+    /// Keep the `..` row in sync with the cursor directory.
+    fn refresh_up(&mut self) {
+        self.up = self.parent_dir().map(|path| Entry {
+            name: "..".into(),
+            path,
+            kind: EntryKind::Dir,
+            size: 0,
+            modified: None,
+            hidden: false,
+            readonly: false,
+        });
+    }
+
+    /// Parent of the cursor directory: the parent node, or `path.parent()`
+    /// at the tree root. `None` at a filesystem root.
+    fn parent_dir(&self) -> Option<PathBuf> {
+        match self.tree.node(self.cursor).parent {
+            Some(p) => Some(self.tree.node(p).entry.path.clone()),
+            None => self.current_dir().parent().map(Path::to_path_buf),
+        }
+    }
+
+    fn is_up(e: &Entry) -> bool {
+        e.name == ".."
+    }
+
+    /// Files the bulk-tag commands act on: never directories or `..`.
+    fn plain_files(&self) -> Vec<Entry> {
+        self.files()
+            .into_iter()
+            .filter(|e| !e.is_dir() && !Self::is_up(e))
+            .cloned()
+            .collect()
+    }
+
+    /// Enter / Right in panel mode: `..` goes up, a folder is entered (and
+    /// the tree node expanded so a later tree view shows the path), a file
+    /// is opened on Enter and ignored on Expand.
+    fn panel_open(&mut self, cmd: Command) -> Outcome {
+        let Some(entry) = self.current_file().cloned() else {
+            return Outcome::Handled;
+        };
+        if Self::is_up(&entry) {
+            return self.panel_up();
+        }
+        if entry.is_dir() {
+            self.tree.expand(self.cursor);
+            if let Some(child) = self.tree.find_child(self.cursor, &entry.name) {
+                self.select_dir(child);
+            }
+            return Outcome::Handled;
+        }
+        if cmd == Command::ToggleExpand {
+            Outcome::Unhandled(Command::Open)
+        } else {
+            Outcome::Handled
+        }
+    }
+
+    /// Leave the current folder. Inside the tree, select the parent and put
+    /// the file cursor on the folder we came from. At the tree root, re-root
+    /// to the parent path so the user can keep walking up.
+    fn panel_up(&mut self) -> Outcome {
+        let came_from = self.current_dir().to_path_buf();
+        if let Some(parent) = self.tree.node(self.cursor).parent {
+            self.select_dir(parent);
+            self.select_file(&came_from);
+            return Outcome::Handled;
+        }
+        let Some(parent) = came_from.parent().map(Path::to_path_buf) else {
+            return Outcome::Handled;
+        };
+        if self.go_to(self.tree.vfs(), &parent).is_ok() {
+            self.select_file(&came_from);
+        }
+        Outcome::Handled
+    }
+
+    fn panel_toggle_tag(&mut self) {
+        let Some(entry) = self.current_file().cloned() else {
+            return;
+        };
+        // The parent row is not a real item in this folder.
+        if Self::is_up(&entry) {
+            return;
+        }
+        self.tags.toggle(&entry.path);
+        self.file_cursor = (self.file_cursor + 1).min(self.files().len().saturating_sub(1));
+    }
+
+    fn panel_tag_command(&mut self, cmd: Command) {
+        let files = self.plain_files();
+        match cmd {
+            Command::TagAll => {
+                self.tags.tag_matching(&files, &Filespec::all());
+            }
+            Command::UntagAll => {
+                self.tags.untag_matching(&files, &Filespec::all());
+            }
+            _ => self.tags.invert(&files),
+        }
     }
 
     fn tree_index(&self) -> usize {
@@ -480,5 +639,21 @@ mod tests {
         assert_eq!(nav.tags.len(), 1);
         nav.apply(Command::ToggleTag);
         assert!(nav.tags.is_empty());
+    }
+
+    #[test]
+    fn panel_listing_is_up_then_dirs_then_files() {
+        let t = fixture();
+        let mut nav = Navigator::new(open(&t));
+        nav.set_panel(true);
+        let names: Vec<_> = nav.files().iter().map(|e| e.name.clone()).collect();
+        // The fixture root has a parent (the temp dir's parent), so `..` leads.
+        assert_eq!(names, ["..", "a", "c", "top.md"]);
+        nav.set_filter("*.md");
+        let names: Vec<_> = nav.files().iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["..", "a", "c", "top.md"], "folders stay unfiltered");
+        nav.set_filter("*.rs");
+        let names: Vec<_> = nav.files().iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, ["..", "a", "c"]);
     }
 }
